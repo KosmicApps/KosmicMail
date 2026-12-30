@@ -1768,42 +1768,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kosmicmail"
-version = "0.3.0"
-dependencies = [
- "accounts",
- "base64 0.22.1",
- "chrono",
- "euclid",
- "http 1.5.0",
- "i18n-embed",
- "i18n-embed-fl",
- "image",
- "imap",
- "io-msgraph",
- "ksni",
- "lettre",
- "libcosmic",
- "lol_html",
- "mail-parser",
- "native-tls",
- "open",
- "reqwest 0.12.28",
- "rust-embed",
- "serde",
- "serde_json",
- "servo",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "url",
- "urlencoding",
- "uuid 1.29.3",
- "xdgen",
- "zbus 5.19.0",
-]
-
-[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5123,6 +5087,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a1886916523694cd6ea3d175f03a1e5010699a2a4cc13696d83d7bea1d80638"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "kosmicmail"
+version = "0.4.0"
+dependencies = [
+ "accounts",
+ "base64 0.22.1",
+ "chrono",
+ "euclid",
+ "http 1.5.0",
+ "i18n-embed",
+ "i18n-embed-fl",
+ "image",
+ "imap",
+ "io-msgraph",
+ "ksni",
+ "lettre",
+ "libcosmic",
+ "lol_html",
+ "mail-parser",
+ "native-tls",
+ "open",
+ "reqwest 0.12.28",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "servo",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "url",
+ "urlencoding",
+ "uuid 1.29.3",
+ "xdgen",
+ "zbus 5.19.0",
 ]
 
 [[package]]
