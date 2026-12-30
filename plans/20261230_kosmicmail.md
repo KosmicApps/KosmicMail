@@ -34,7 +34,7 @@ carried over. The plan for all of KosmicApps is `plans/20261230_kosmicapps.md` i
       CosmicMail 0.3.1, adds the shared repository, and removes it when the last app goes.
 - [ ] A `workflow_dispatch` run of the release workflow passes on this branch. It also covers Ubuntu
       24.04 and Debian 13, which a package built on the maintainer's newer system can't run on.
-- [ ] The maintainer signs in to an account in KosmicMail, and it's still there after a restart.
+- [x] The maintainer signs in to an account in KosmicMail, and it's still there after a restart.
 
 ## Decisions & history
 - 2026-12-30: The maintainer chose the name and to start from scratch, and renamed the GitHub
