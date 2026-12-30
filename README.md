@@ -57,7 +57,7 @@ Installing the `.deb` or `.rpm` also adds the KosmicApps package repository, so 
 with your normal updates (`sudo apt update && sudo apt full-upgrade`, `sudo dnf upgrade` or
 `sudo zypper update`).
 Packages are signed with the key at <https://packages.kosmicapps.com/kosmicapps.asc> (fingerprint
-`1BFD A262 1E66 268C C40B 5897 99E9 2300 A7CC 54AC`).
+`EF99 9463 904C E983 5979 A1B7 9128 CFF7 7CD6 A9E2`).
 
 To add the repository first and install from it instead:
 

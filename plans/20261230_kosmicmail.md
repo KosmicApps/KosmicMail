@@ -46,3 +46,4 @@ carried over. The plan for all of KosmicApps is `plans/20261230_kosmicapps.md` i
 - 2026-12-30: Local checks: 45 tests passed. The container test first failed on Fedora (a package built
   on Pop!_OS wants Debian's name for `libbz2`; CI's doesn't, so the test skips that check) and on
   openSUSE (zypper refused the old package's unknown signature, so the workflow now skips it there).
+- 2026-12-30: The maintainer made a new signing key for KosmicApps, so the packages carry that one.
