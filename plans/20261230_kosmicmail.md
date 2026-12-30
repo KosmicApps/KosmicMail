@@ -32,7 +32,7 @@ carried over. The plan for all of KosmicApps is `plans/20261230_kosmicapps.md` i
 - [x] The desktop entry passes `desktop-file-validate`.
 - [x] In clean Ubuntu 26.04, Fedora 45 and openSUSE containers, the package installs, replaces
       CosmicMail 0.3.1, adds the shared repository, and removes it when the last app goes.
-- [ ] A `workflow_dispatch` run of the release workflow passes on this branch. It also covers Ubuntu
+- [x] A `workflow_dispatch` run of the release workflow passes on this branch. It also covers Ubuntu
       24.04 and Debian 13, which a package built on the maintainer's newer system can't run on.
 - [x] The maintainer signs in to an account in KosmicMail, and it's still there after a restart.
 
