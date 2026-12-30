@@ -1,7 +1,7 @@
 # Name of the application's binary.
-name := 'cosmicmail'
+name := 'kosmicmail'
 # The unique ID of the application.
-appid := 'app.cosmicmail.Mail'
+appid := 'com.kosmicapps.Mail'
 
 # Path to root file system, which defaults to `/`.
 rootdir := ''
@@ -140,17 +140,12 @@ flatpak-bundle *args: flatpak-cargo-sources
     flatpak build-bundle .flatpak-builder/repo dist/{{appid}}.flatpak {{appid}}
 
 # Builds the release binary and a stripped copy of it for the packages, and the apt source file
-# the .deb installs.
+# the .deb adds to the system.
 package-binary:
     cargo build --locked --release
     install -Dm0755 {{ cargo-target-dir / 'release' / name }} target/pkg/{{name}}
     strip --strip-unneeded target/pkg/{{name}}
-    packaging/apt-source.sh packaging/cosmicmail.asc > target/pkg/cosmicmail.sources
-
-# Builds the signed apt and dnf repository from the packages in a folder. See
-# packaging/build-repository.sh for the key it needs.
-repository packages output:
-    packaging/build-repository.sh {{quote(packages)}} {{quote(output)}}
+    packaging/apt-source.sh packaging/kosmicapps.asc > target/pkg/kosmicapps.sources
 
 # Builds a `.deb` under dist. Needs `cargo install cargo-deb`.
 deb: package-binary
@@ -167,8 +162,8 @@ appimage:
     #!/usr/bin/env bash
     set -euo pipefail
     export ARCH=x86_64
-    APPIMAGE=CosmicMail-x86_64.AppImage
-    repository="${GITHUB_REPOSITORY:-CosmicMail/CosmicMail}"
+    APPIMAGE=KosmicMail-x86_64.AppImage
+    repository="${GITHUB_REPOSITORY:-KosmicApps/KosmicMail}"
 
     if [[ "$(uname -sm)" != "Linux x86_64" ]]; then
         echo "AppImage packaging requires Linux x86_64." >&2

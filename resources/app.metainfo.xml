@@ -1,22 +1,22 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>app.cosmicmail.Mail</id>
+  <id>com.kosmicapps.Mail</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
-  <name>CosmicMail</name>
+  <name>KosmicMail</name>
   <summary>A mail client for the COSMIC desktop</summary>
   <description>
     <p>Read, organize, and send email on the COSMIC desktop.</p>
   </description>
   <icon type="remote" width="64" height="64" scale="1">
-    https://github.com/CosmicMail/CosmicMail/raw/main/resources/icons/hicolor/scalable/apps/icon.svg
+    https://github.com/KosmicApps/KosmicMail/raw/main/resources/icons/hicolor/scalable/apps/icon.svg
   </icon>
-  <url type="homepage">https://cosmicmail.app</url>
-  <url type="vcs-browser">https://github.com/CosmicMail/CosmicMail</url>
-  <launchable type="desktop-id">app.cosmicmail.Mail.desktop</launchable>
+  <url type="homepage">https://kosmicapps.com</url>
+  <url type="vcs-browser">https://github.com/KosmicApps/KosmicMail</url>
+  <launchable type="desktop-id">com.kosmicapps.Mail.desktop</launchable>
   <provides>
     <id>com.system76.CosmicApplication</id>
-    <binary>cosmicmail</binary>
+    <binary>kosmicmail</binary>
   </provides>
   <requires>
     <display_length compare="ge">360</display_length>
