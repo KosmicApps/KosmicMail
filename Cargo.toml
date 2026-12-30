@@ -1,52 +1,62 @@
 [package]
-name = "cosmicmail"
+name = "kosmicmail"
 version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "A mail client for the COSMIC desktop"
-homepage = "https://cosmicmail.app"
-repository = "https://github.com/CosmicMail/CosmicMail"
+homepage = "https://kosmicapps.com"
+repository = "https://github.com/KosmicApps/KosmicMail"
 
 # `.deb` and `.rpm` packages, built by `just deb` and `just rpm` from a stripped copy of the
 # release binary in target/pkg. Shared libraries are added as dependencies automatically; the ones
 # loaded at runtime (Wayland, EGL, Vulkan) aren't visible to that, so they are listed by hand.
 [package.metadata.deb]
-name = "cosmicmail"
-maintainer = "CosmicMail <hello@cosmicmail.app>"
-copyright = "CosmicMail contributors"
+name = "kosmicmail"
+maintainer = "KosmicApps <hello@kosmicapps.com>"
+copyright = "KosmicMail contributors"
 license-file = ["LICENSE", "0"]
 section = "mail"
 priority = "optional"
 depends = "$auto, libwayland-client0, libwayland-egl1, libegl1"
 recommends = "xdg-desktop-portal, libvulkan1"
+# The app's name until December 2026.
+conflicts = "cosmicmail"
+replaces = "cosmicmail"
+maintainer-scripts = "packaging/deb"
 extended-description = """\
-CosmicMail is a mail client for the COSMIC desktop. It works with any IMAP account and \
+KosmicMail is a mail client for the COSMIC desktop. It works with any IMAP account and \
 signs in to Google and Microsoft accounts through the browser. It connects straight to your \
 mail provider, and keeps your mail and credentials on your computer."""
 assets = [
-    ["target/pkg/cosmicmail", "usr/bin/", "755"],
-    ["target/xdgen/app.desktop", "usr/share/applications/app.cosmicmail.Mail.desktop", "644"],
-    ["target/xdgen/app.metainfo.xml", "usr/share/metainfo/app.cosmicmail.Mail.metainfo.xml", "644"],
-    ["resources/icons/hicolor/scalable/apps/icon.svg", "usr/share/icons/hicolor/scalable/apps/app.cosmicmail.Mail.svg", "644"],
-    ["resources/icons/hicolor/symbolic/apps/icon-symbolic.svg", "usr/share/icons/hicolor/symbolic/apps/app.cosmicmail.Mail-symbolic.svg", "644"],
-    # Adds the apt repository, so updates arrive with apt. Files under /etc are conffiles.
-    ["target/pkg/cosmicmail.sources", "etc/apt/sources.list.d/cosmicmail.sources", "644"],
+    ["target/pkg/kosmicmail", "usr/bin/", "755"],
+    ["target/xdgen/app.desktop", "usr/share/applications/com.kosmicapps.Mail.desktop", "644"],
+    ["target/xdgen/app.metainfo.xml", "usr/share/metainfo/com.kosmicapps.Mail.metainfo.xml", "644"],
+    ["resources/icons/hicolor/scalable/apps/icon.svg", "usr/share/icons/hicolor/scalable/apps/com.kosmicapps.Mail.svg", "644"],
+    ["resources/icons/hicolor/symbolic/apps/icon-symbolic.svg", "usr/share/icons/hicolor/symbolic/apps/com.kosmicapps.Mail-symbolic.svg", "644"],
+    # The apt repository, which packaging/deb/postinst adds so updates arrive with apt.
+    ["target/pkg/kosmicapps.sources", "usr/share/kosmicmail/kosmicapps.sources", "644"],
 ]
 
 [package.metadata.generate-rpm]
-name = "cosmicmail"
+name = "kosmicmail"
 summary = "Mail client for the COSMIC desktop"
-url = "https://cosmicmail.app"
+url = "https://kosmicapps.com"
 assets = [
-    { source = "target/pkg/cosmicmail", dest = "/usr/bin/cosmicmail", mode = "755" },
-    { source = "target/xdgen/app.desktop", dest = "/usr/share/applications/app.cosmicmail.Mail.desktop", mode = "644" },
-    { source = "target/xdgen/app.metainfo.xml", dest = "/usr/share/metainfo/app.cosmicmail.Mail.metainfo.xml", mode = "644" },
-    { source = "resources/icons/hicolor/scalable/apps/icon.svg", dest = "/usr/share/icons/hicolor/scalable/apps/app.cosmicmail.Mail.svg", mode = "644" },
-    { source = "resources/icons/hicolor/symbolic/apps/icon-symbolic.svg", dest = "/usr/share/icons/hicolor/symbolic/apps/app.cosmicmail.Mail-symbolic.svg", mode = "644" },
-    { source = "LICENSE", dest = "/usr/share/licenses/cosmicmail/LICENSE", mode = "644", doc = true },
-    # Adds the dnf repository, so updates arrive with dnf.
-    { source = "packaging/cosmicmail.repo", dest = "/etc/yum.repos.d/cosmicmail.repo", mode = "644", config = "noreplace" },
+    { source = "target/pkg/kosmicmail", dest = "/usr/bin/kosmicmail", mode = "755" },
+    { source = "target/xdgen/app.desktop", dest = "/usr/share/applications/com.kosmicapps.Mail.desktop", mode = "644" },
+    { source = "target/xdgen/app.metainfo.xml", dest = "/usr/share/metainfo/com.kosmicapps.Mail.metainfo.xml", mode = "644" },
+    { source = "resources/icons/hicolor/scalable/apps/icon.svg", dest = "/usr/share/icons/hicolor/scalable/apps/com.kosmicapps.Mail.svg", mode = "644" },
+    { source = "resources/icons/hicolor/symbolic/apps/icon-symbolic.svg", dest = "/usr/share/icons/hicolor/symbolic/apps/com.kosmicapps.Mail-symbolic.svg", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/kosmicmail/LICENSE", mode = "644", doc = true },
+    # The dnf and zypper repository, which packaging/rpm/post.sh adds so updates arrive with them.
+    { source = "packaging/kosmicapps.repo", dest = "/usr/share/kosmicmail/kosmicapps.repo", mode = "644" },
 ]
+post_install_script = "packaging/rpm/post.sh"
+post_uninstall_script = "packaging/rpm/postun.sh"
+
+# The app's name until December 2026.
+[package.metadata.generate-rpm.obsoletes]
+cosmicmail = "*"
 
 [package.metadata.generate-rpm.requires]
 "libwayland-client.so.0()(64bit)" = "*"
@@ -58,7 +68,7 @@ xdg-desktop-portal = "*"
 "libvulkan.so.1()(64bit)" = "*"
 
 [dependencies]
-accounts = { git = "https://github.com/CosmicMail/cosmic-ext-accounts", rev = "e09ce43b1a5f0c732a19827b50245463e828f55a", features = ["mail", "libcosmic"] }
+accounts = { git = "https://github.com/KosmicApps/cosmic-ext-accounts", rev = "e09ce43b1a5f0c732a19827b50245463e828f55a", features = ["mail", "libcosmic"] }
 base64 = "0.22"
 chrono = "0.4"
 euclid = "0.22"

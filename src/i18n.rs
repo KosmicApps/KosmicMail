@@ -55,6 +55,6 @@ mod tests {
     fn english_strings_load() {
         // The Fluent file is found by the crate's name, so renaming the crate without renaming
         // `i18n/<lang>/<name>.ftl` would only fail at runtime.
-        assert_eq!(crate::fl!("app-title"), "CosmicMail");
+        assert_eq!(crate::fl!("app-title"), "KosmicMail");
     }
 }

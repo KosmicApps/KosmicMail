@@ -1,17 +1,18 @@
 # AGENTS.md
 
-Guidance for AI coding agents (and humans) working on CosmicMail. Read this before changing anything.
+Guidance for AI coding agents (and humans) working on KosmicMail. Read this before changing anything.
 
 ## The project
 
-CosmicMail is a mail client for the COSMIC desktop, written in Rust with libcosmic. It's a fork of
+KosmicMail is a mail client for the COSMIC desktop, written in Rust with libcosmic. It's a fork of
 [cosmic-ext-mail](https://github.com/cosmic-ext-orbit/cosmic-ext-mail). The repo is
-[CosmicMail/CosmicMail](https://github.com/CosmicMail/CosmicMail); `origin` is the fork and `upstream`
+[KosmicApps/KosmicMail](https://github.com/KosmicApps/KosmicMail); `origin` is the fork and `upstream`
 is the original. Upstream's conventions no longer bind this project.
 
-- App ID: `app.cosmicmail.Mail`, defined once as `APP_ID` in `src/config.rs`. The display name is
-  "CosmicMail", and the crate, binary and package are all `cosmicmail`. The upstream name
-  `cosmic-ext-mail` isn't used anywhere. Ask before renaming anything a user can see.
+- App ID: `com.kosmicapps.Mail`, defined once as `APP_ID` in `src/config.rs`. The display name is
+  "KosmicMail", and the crate, binary and package are all `kosmicmail`. The upstream name
+  `cosmic-ext-mail` isn't used anywhere. The app was called CosmicMail (`app.cosmicmail.Mail`) until
+  December 2026, and older plans use that name. Ask before renaming anything a user can see.
 - Linux (COSMIC) is the main target. Linux-only code is gated with `#[cfg(target_os = "linux")]`.
 
 ## How work is done
@@ -63,13 +64,13 @@ reason to change them, and if there is, say so in the new plan.
 
 - Toolchain: rustup stable. The distro's `rustc` is too old (`mail-parser` needs 1.98 or newer). In a
   non-login shell, run `source ~/.cargo/env` first. Build dependencies are listed in `README.md`.
-- `just run` builds a release binary and runs it inside an `app-app.cosmicmail.Mail-*.scope`
+- `just run` builds a release binary and runs it inside an `app-com.kosmicapps.Mail-*.scope`
   systemd scope. Keep the scope: the Secret portal keys the account store by the systemd unit, so
   without it a terminal launch can't decrypt accounts made from the launcher.
 - **The app is single-instance.** If a copy is already running (often the installed
-  `/usr/bin/cosmicmail`), `just run` builds, hands over to that copy and exits, and you see the
-  old build. Before assuming a change is missing, check with `pgrep -af cosmicmail`.
-- Closing the window doesn't quit: CosmicMail keeps running to check mail and shows a tray icon. Quit from
+  `/usr/bin/kosmicmail`), `just run` builds, hands over to that copy and exits, and you see the
+  old build. Before assuming a change is missing, check with `pgrep -af kosmicmail`.
+- Closing the window doesn't quit: KosmicMail keeps running to check mail and shows a tray icon. Quit from
   the tray or the app menu.
 - `sudo just install` installs the app, desktop entry and icons under `/usr`. It needs the
   maintainer's password, so agents can't run it.
@@ -97,7 +98,7 @@ reason to change them, and if there is, say so in the new plan.
 - `src/features/accounts/`: accounts, sign-in and connections, built on the accounts library.
 - `src/features/composer/`, `reader/` and `email/`: writing, reading and rendering mail (HTML mail
   is rendered with Servo).
-- `i18n/<lang>/cosmicmail.ftl`: Fluent strings. `resources/`: desktop entry, metadata and
+- `i18n/<lang>/kosmicmail.ftl`: Fluent strings. `resources/`: desktop entry, metadata and
   icons. `flatpak/`: the Flatpak manifest.
 
 ## Conventions
@@ -110,14 +111,14 @@ reason to change them, and if there is, say so in the new plan.
 - Write tests for new behaviour next to the code, in the module's `tests` block.
 - **New installed files** (icons, data) must be added in every place that installs them: the
   `install` and `uninstall` recipes in the `justfile`, the `.deb` and `.rpm` asset lists in
-  `Cargo.toml`, `flatpak/app.cosmicmail.Mail.json`, and the `appimage` recipe.
+  `Cargo.toml`, `flatpak/com.kosmicapps.Mail.json`, and the `appimage` recipe.
 - **New dependencies:** prefer small crates. Check that `Cargo.lock` only gains what you expect;
   `cargo update -p <crate>` can move libcosmic along with it.
 
 ## The accounts library
 
-The app depends on CosmicMail's fork of
-[cosmic-ext-accounts](https://github.com/CosmicMail/cosmic-ext-accounts), pinned by `rev` in
+The app depends on KosmicMail's fork of
+[cosmic-ext-accounts](https://github.com/KosmicApps/cosmic-ext-accounts), pinned by `rev` in
 `Cargo.toml`.
 
 - Library changes go to the fork first, then bump the pinned `rev`.
@@ -127,9 +128,9 @@ The app depends on CosmicMail's fork of
 
 ## Accounts and stored data
 
-- Accounts live in `~/.local/share/app.cosmicmail.Mail/accounts.enc`, encrypted with a key derived
+- Accounts live in `~/.local/share/com.kosmicapps.Mail/accounts.enc`, encrypted with a key derived
   from the Secret portal and the app ID. Changing the app ID or the launch identity makes the store
   unreadable, and users would have to add their accounts again.
-- Mail is cached under `~/.cache/app.cosmicmail.Mail/`. Settings are in
-  `~/.config/cosmic/app.cosmicmail.Mail/`.
+- Mail is cached under `~/.cache/com.kosmicapps.Mail/`. Settings are in
+  `~/.config/cosmic/com.kosmicapps.Mail/`.
 - OAuth client IDs are kept in the source on purpose, as upstream and Thunderbird do.

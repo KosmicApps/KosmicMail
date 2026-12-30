@@ -2,7 +2,7 @@
 
 use super::Attachment;
 use crate::features::mailbox::Contact;
-use cosmicmail::PreparedEmail;
+use kosmicmail::PreparedEmail;
 use mail_parser::MessageParser;
 use std::sync::Arc;
 

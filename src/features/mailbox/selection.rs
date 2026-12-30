@@ -17,7 +17,7 @@ use std::borrow::Cow;
 
 /// The MIME type of a drag of messages, private to the app so other apps'
 /// drags aren't taken for one.
-pub const DRAG_MIME: &str = "application/x-app.cosmicmail.mail-messages";
+pub const DRAG_MIME: &str = "application/x-com.kosmicapps.mail-messages";
 
 /// What a dragged card offers: a marker, since the messages stay in the app.
 #[derive(Clone, Debug)]

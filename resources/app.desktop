@@ -1,11 +1,11 @@
 [Desktop Entry]
-Name=CosmicMail
+Name=KosmicMail
 Comment=A mail client for the COSMIC desktop
 Type=Application
-Icon=app.cosmicmail.Mail
-Exec=cosmicmail
+Icon=com.kosmicapps.Mail
+Exec=kosmicmail
 Terminal=false
 StartupNotify=true
-StartupWMClass=app.cosmicmail.Mail
+StartupWMClass=com.kosmicapps.Mail
 Categories=Network;Email;
 Keywords=COSMIC;Mail;Email;
