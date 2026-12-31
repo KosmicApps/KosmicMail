@@ -21,7 +21,6 @@ pub enum Action {
     Menu(MenuAction),
     NewMessage,
     Search,
-    Refresh,
     CloseWindow,
     Folder(Folder),
     Step(isize),
@@ -66,8 +65,8 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     let mut bindings = vec![
         binding(Mail, NewMessage, &[Ctrl], character("n")),
         binding(Mail, Search, &[Ctrl], character("f")),
-        binding(Mail, Refresh, &[Ctrl], character("r")),
-        binding(Mail, Refresh, &[], Key::Named(Named::F5)),
+        binding(Mail, Menu(MenuAction::Refresh), &[Ctrl], character("r")),
+        binding(Mail, Menu(MenuAction::Refresh), &[], Key::Named(Named::F5)),
         binding(
             Mail,
             Menu(MenuAction::Open(ContextPage::Accounts)),
@@ -151,10 +150,12 @@ impl Action {
                 fl!("account-menu-rules")
             }
             Self::Menu(MenuAction::AccountSettings(_)) => fl!("account-menu-settings"),
+            Self::Menu(MenuAction::Refresh) => fl!("mail-refresh"),
+            Self::Menu(MenuAction::Sort(_)) => fl!("sort-by"),
+            Self::Menu(MenuAction::ToggleFolders) => fl!("show-folders"),
             Self::Menu(MenuAction::Quit) => fl!("mail-quit"),
             Self::NewMessage => fl!("new-message"),
             Self::Search => fl!("search-mail"),
-            Self::Refresh => fl!("mail-refresh"),
             Self::CloseWindow | Self::CloseDialog => fl!("shortcut-close"),
             Self::Folder(folder) => folder.label(),
             Self::Step(direction) if direction < 0 => fl!("shortcut-previous-message"),

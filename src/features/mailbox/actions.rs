@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+//! Changes to messages. They show in the list at once, and roll back if the
+//! server refuses.
+//!
+//! A move waits [`UNDO_TIME`] before the server is told, so undoing it only
+//! means forgetting it. Moving it back later would be harder: a moved
+//! message gets a new ID, so it would have to be found again first.
+
 use super::{Folder, Mail, MailId, Mailbox, Message, remote};
 use crate::features::accounts::Accounts;
 use cosmic::Task;
+use std::time::Duration;
 
-#[derive(Clone, Copy, Debug)]
+/// How long a move can be undone.
+const UNDO_TIME: Duration = Duration::from_secs(6);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
     Move(Folder),
     DeletePermanently,
@@ -58,6 +69,16 @@ impl PendingChange {
         }
     }
 }
+
+/// The latest move, while it can still be undone.
+pub(super) struct HeldMove {
+    batch: u64,
+    destination: Folder,
+    ids: Vec<MailId>,
+}
+
+/// A change to send to the server, and the folder it was made in.
+type Request = (Folder, MailId, Change);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ChangeStart {
@@ -203,22 +224,146 @@ impl Mailbox {
         }
     }
 
-    pub fn request_change(
+    /// The messages a change to `id`'s row is for. Moving, deleting and
+    /// marking read act on the whole conversation. Marking unread and
+    /// starring need only its newest message, and unstarring every star.
+    pub fn change_targets(&self, id: &MailId, change: Change) -> Vec<MailId> {
+        if matches!(change, Change::Seen(false) | Change::Flagged(true)) {
+            return vec![id.clone()];
+        }
+        self.conversation_ids(id)
+    }
+
+    /// Makes a change to several messages. Returns the task that tells the
+    /// server, and whether the open message left the list.
+    pub fn request_changes(
         &mut self,
         accounts: &Accounts,
-        id: MailId,
+        ids: &[MailId],
         change: Change,
     ) -> (Task<Message>, bool) {
-        let closes_reader =
-            change.removes_message() && self.selected().is_some_and(|mail| mail.id == id);
-        match self.begin_change(&id, change) {
-            ChangeStart::Send => (
-                Self::send_change(accounts, self.folder(), id, change),
-                closes_reader,
-            ),
-            ChangeStart::Queued => (Task::none(), closes_reader),
-            ChangeStart::Unavailable => (Task::none(), false),
+        let was_open = self.selected.is_some();
+        let (requests, held) = self.start_changes(ids, change);
+        let mut tasks = Self::send(accounts, requests);
+        if let Some(batch) = held {
+            tasks.push(Task::perform(tokio::time::sleep(UNDO_TIME), move |()| {
+                Message::Release(batch)
+            }));
         }
+        (Task::batch(tasks), was_open && self.selected.is_none())
+    }
+
+    /// Applies a change to the list. Returns the changes to send now, and
+    /// the batch to release later if these are held.
+    fn start_changes(&mut self, ids: &[MailId], change: Change) -> (Vec<Request>, Option<u64>) {
+        let folder = self.folder();
+        let Change::Move(destination) = change else {
+            let requests = ids
+                .iter()
+                .filter(|id| self.begin_change(id, change) == ChangeStart::Send)
+                .map(|id| (folder, id.clone(), change))
+                .collect();
+            return (requests, None);
+        };
+        let moved: Vec<_> = ids
+            .iter()
+            .filter(|id| self.begin_change(id, change) != ChangeStart::Unavailable)
+            .cloned()
+            .collect();
+        if moved.is_empty() {
+            return (Vec::new(), None);
+        }
+        // Only the latest move can be undone, so the one before it can go.
+        let requests = self.release_held();
+        self.held_batch += 1;
+        self.held = Some(HeldMove {
+            batch: self.held_batch,
+            destination,
+            ids: moved,
+        });
+        (requests, Some(self.held_batch))
+    }
+
+    /// The folder the latest move went to, while it can be undone.
+    pub fn undoable(&self) -> Option<Folder> {
+        self.held.as_ref().map(|held| held.destination)
+    }
+
+    /// Whether the server still has to be told about a change.
+    pub fn has_pending_changes(&self) -> bool {
+        !self.pending_changes.is_empty()
+    }
+
+    /// Sends a held move once its time to undo is over.
+    pub fn release(&mut self, accounts: &Accounts, batch: u64) -> Task<Message> {
+        if self.held.as_ref().is_none_or(|held| held.batch != batch) {
+            return Task::none();
+        }
+        self.release_now(accounts)
+    }
+
+    /// Sends a held move without waiting, as when the app quits.
+    pub fn release_now(&mut self, accounts: &Accounts) -> Task<Message> {
+        let requests = self.release_held();
+        Task::batch(Self::send(accounts, requests))
+    }
+
+    fn release_held(&mut self) -> Vec<Request> {
+        let Some(held) = self.held.take() else {
+            return Vec::new();
+        };
+        // A message whose earlier change is still on its way to the server
+        // is moved when that finishes; see `complete_change`.
+        self.pending_changes
+            .iter()
+            .filter(|pending| {
+                pending.change.removes_message() && held.ids.contains(&pending.original.id)
+            })
+            .map(|pending| (pending.folder, pending.original.id.clone(), pending.change))
+            .collect()
+    }
+
+    /// Takes back the latest move. Returns whether the open message came
+    /// back with it.
+    pub fn undo(&mut self) -> bool {
+        let Some(held) = self.held.take() else {
+            return false;
+        };
+        let folder = self.folder();
+        let selection = self.selected().map(|mail| mail.id.clone());
+        let mut reopen = None;
+        for id in held.ids {
+            let Some(index) = self
+                .pending_changes
+                .iter()
+                .position(|pending| pending.original.id == id)
+            else {
+                continue;
+            };
+            let mut pending = self.pending_changes.remove(index);
+            pending.queued.retain(|change| !change.removes_message());
+            if pending.folder == folder {
+                let mut restored = vec![pending.original.clone()];
+                if !pending.change.removes_message() {
+                    pending.apply(&mut restored);
+                }
+                if self.message_index(&id).is_none() {
+                    self.contents.messages.append(&mut restored);
+                }
+                if pending.was_selected {
+                    reopen = Some(id);
+                }
+            }
+            if !pending.change.removes_message() {
+                pending.was_selected = false;
+                self.pending_changes.push(pending);
+            }
+        }
+        self.contents.sort();
+        self.invalidate_threads();
+        let reopened = selection.is_none() && reopen.is_some();
+        self.selected = selection.or(reopen).and_then(|id| self.message_index(&id));
+        reopened && self.selected.is_some()
     }
 
     pub fn complete_change(
@@ -231,8 +376,13 @@ impl Mailbox {
     ) -> ActionOutcome {
         let completion = self.finish_change(&id, result.is_ok());
         let error = result.err();
+        let held = |held: &HeldMove| held.ids.contains(&id);
         let task = if let Some(next) = completion.next {
-            Self::send_change(accounts, folder, id, next)
+            if next.removes_message() && self.held.as_ref().is_some_and(held) {
+                Task::none()
+            } else {
+                Self::send_change(accounts, folder, id, next)
+            }
         } else if error.is_none()
             && (self.folder() == folder
                 || matches!(change, Change::Move(destination) if self.folder() == destination))
@@ -246,6 +396,13 @@ impl Mailbox {
             error,
             reload_reader: completion.restored_selection,
         }
+    }
+
+    fn send(accounts: &Accounts, requests: Vec<Request>) -> Vec<Task<Message>> {
+        requests
+            .into_iter()
+            .map(|(folder, id, change)| Self::send_change(accounts, folder, id, change))
+            .collect()
     }
 
     fn send_change(
@@ -270,5 +427,114 @@ impl Mailbox {
             remote::change(account, folder, id.clone(), change),
             move |result| Message::Changed(folder, id, change, result),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::mailbox::Status;
+
+    /// A loaded Inbox: a two-message conversation (3 and 1), and 2.
+    fn inbox() -> (Mailbox, Vec<MailId>) {
+        let mut mailbox = Mailbox::new();
+        mailbox.status = Status::Loaded;
+        mailbox.contents.messages = [(3, "a@x"), (2, "b@x"), (1, "a@x")]
+            .map(|(uid, reference)| Mail {
+                id: MailId {
+                    folder: "INBOX".into(),
+                    uid_validity: 1,
+                    uid,
+                    ..MailId::default()
+                },
+                unread: uid == 3,
+                timestamp: i64::from(uid),
+                thread: Some(crate::features::mailbox::threads::ThreadHeaders {
+                    message_id: Some(format!("{uid}@x")),
+                    references: vec![reference.into()],
+                }),
+                ..Mail::default()
+            })
+            .into();
+        let ids = mailbox.contents.messages.iter().map(|mail| mail.id.clone());
+        let ids = ids.collect();
+        (mailbox, ids)
+    }
+
+    fn uids(mailbox: &Mailbox) -> Vec<u32> {
+        let messages = mailbox.contents.messages.iter();
+        messages.map(|mail| mail.id.uid).collect()
+    }
+
+    fn sent(requests: &[Request]) -> Vec<u32> {
+        requests.iter().map(|(_, id, _)| id.uid).collect()
+    }
+
+    const ARCHIVE: Change = Change::Move(Folder::Archive);
+
+    #[test]
+    fn undo_restores_every_message_and_sends_nothing() {
+        let (mut mailbox, ids) = inbox();
+        assert!(mailbox.set_selection(Some(0)));
+        // Opening the conversation marked it read, which is still being sent.
+        let (requests, held) = mailbox.start_changes(&ids[..1], Change::Seen(true));
+        assert_eq!((sent(&requests), held), (vec![3], None));
+
+        let targets = mailbox.change_targets(&ids[0], ARCHIVE);
+        assert_eq!(targets, [ids[0].clone(), ids[2].clone()]);
+        let (requests, held) = mailbox.start_changes(&targets, ARCHIVE);
+        assert!(requests.is_empty() && held.is_some());
+        assert_eq!(uids(&mailbox), [2]);
+        assert!(matches!(mailbox.undoable(), Some(Folder::Archive)));
+
+        // Marking it read finishes; the move must keep waiting.
+        assert!(mailbox.finish_change(&ids[0], true).next.is_some());
+        assert_eq!(uids(&mailbox), [2]);
+
+        assert!(mailbox.undo(), "the open message comes back open");
+        assert_eq!(uids(&mailbox), [3, 2, 1]);
+        assert_eq!(mailbox.selected().unwrap().id, ids[0]);
+        assert!(!mailbox.selected().unwrap().unread, "it stays read");
+        assert!(mailbox.undoable().is_none());
+        assert!(!mailbox.has_pending_changes());
+        assert!(mailbox.release_held().is_empty());
+        assert!(!mailbox.undo());
+    }
+
+    #[test]
+    fn waiting_changes_are_sent_after_the_delay_or_on_quit() {
+        let (mut mailbox, ids) = inbox();
+        let accounts = Accounts::new();
+        let (_, first) = mailbox.start_changes(&ids[..1], ARCHIVE);
+        // A second move sends the first, which can no longer be undone.
+        let (requests, second) = mailbox.start_changes(&ids[1..2], ARCHIVE);
+        assert_eq!(sent(&requests), [3]);
+        assert_ne!(first, second);
+
+        // The first one's timer doesn't cut the second one's time short.
+        let _ = mailbox.release(&accounts, first.unwrap());
+        assert!(mailbox.undoable().is_some());
+        let _ = mailbox.release(&accounts, second.unwrap());
+        assert!(mailbox.undoable().is_none());
+        assert!(mailbox.has_pending_changes(), "until the server answers");
+
+        // Quitting sends what is waiting, except a message whose earlier
+        // change is still on its way: that one follows it.
+        let (mut mailbox, ids) = inbox();
+        mailbox.start_changes(&ids[..1], Change::Seen(true));
+        mailbox.start_changes(&ids, ARCHIVE);
+        assert_eq!(sent(&mailbox.release_held()), [2, 1]);
+        assert!(matches!(
+            mailbox.finish_change(&ids[0], true).next,
+            Some(ARCHIVE)
+        ));
+    }
+
+    #[test]
+    fn permanent_deletion_is_never_delayed() {
+        let (mut mailbox, ids) = inbox();
+        let (requests, held) = mailbox.start_changes(&ids, Change::DeletePermanently);
+        assert_eq!((sent(&requests), held), (vec![3, 2, 1], None));
+        assert!(mailbox.undoable().is_none());
     }
 }

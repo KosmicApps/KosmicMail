@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::EmailView;
+use super::{Colours, EmailView};
 use cosmic::iced::advanced::image::{self, Renderer as _};
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, clipboard, layout, renderer,
@@ -15,7 +15,7 @@ use servo::{
 
 pub(super) enum Appearance {
     Fixed,
-    Themed(Option<bool>),
+    Themed(Colours),
 }
 
 pub(super) struct Pane<'a, Message> {
@@ -39,15 +39,14 @@ impl<Message> Widget<Message, Theme, Renderer> for Pane<'_, Message> {
         &self,
         _: &Tree,
         renderer: &mut Renderer,
-        theme: &Theme,
+        _: &Theme,
         style: &renderer::Style,
         layout: Layout<'_>,
         _: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        if let Appearance::Themed(dark_override) = self.appearance {
-            self.preview
-                .set_dark_mode(dark_override.unwrap_or(theme.cosmic().is_dark));
+        if let Appearance::Themed(colours) = self.appearance {
+            self.preview.set_colours(colours);
         }
         let scale = style.scale_factor as f32;
         if self.preview.scale.replace(scale) != scale {
@@ -57,16 +56,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Pane<'_, Message> {
         if let Some(frame) = self.preview.frame.borrow().as_ref()
             && let Some(clip) = bounds.intersection(viewport)
         {
-            let mut image = image::Image::new(frame.handle().clone());
-            if matches!(self.appearance, Appearance::Themed(_)) {
-                let [_, _, bottom_right, bottom_left] = theme.cosmic().corner_radii.radius_s;
-                // The WGPU image shader uses the opposite corner order from Iced's Radius.
-                image.border_radius = match renderer {
-                    Renderer::Primary(_) => [bottom_right, bottom_left, 0.0, 0.0],
-                    Renderer::Secondary(_) => [0.0, 0.0, bottom_right, bottom_left],
-                }
-                .into();
-            }
+            let image = image::Image::new(frame.handle().clone());
             renderer.draw_image(image, bounds, clip);
         }
     }

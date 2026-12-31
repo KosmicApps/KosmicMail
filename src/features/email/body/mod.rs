@@ -15,24 +15,35 @@ pub enum EmailBody<'a> {
 
 /// Sanitized message content ready to display in an email preview.
 #[derive(Debug, Clone)]
-pub struct PreparedEmail(pub(super) Arc<str>);
+pub struct PreparedEmail {
+    pub(super) html: Arc<str>,
+    /// It has no layout of its own: plain text, or HTML without tables.
+    pub(super) text_only: bool,
+}
 
 impl PreparedEmail {
+    fn new(html: &str, inline_images: &HashMap<String, String>) -> Result<Self, String> {
+        let text_only = !html.to_ascii_lowercase().contains("<table");
+        html::prepare(html, inline_images).map(|html| Self {
+            html: html.into(),
+            text_only,
+        })
+    }
+
     /// Prepares an already parsed message, including its inline images.
     pub fn from_message(message: &mail_parser::Message<'_>) -> Result<Self, String> {
         let (html, inline_images) = mime::decode(message);
-        html::prepare(&html, &inline_images).map(|html| Self(html.into()))
+        Self::new(&html, &inline_images)
     }
 }
 
 impl EmailBody<'_> {
     pub(super) fn prepare(self) -> Result<PreparedEmail, String> {
         match self {
-            Self::Html(html) => {
-                html::prepare(html, &HashMap::new()).map(|html| PreparedEmail(html.into()))
+            Self::Html(html) => PreparedEmail::new(html, &HashMap::new()),
+            Self::PlainText(text) => {
+                PreparedEmail::new(&html::plain_text_html(text), &HashMap::new())
             }
-            Self::PlainText(text) => html::prepare(&html::plain_text_html(text), &HashMap::new())
-                .map(|html| PreparedEmail(html.into())),
             Self::Mime(raw) => {
                 let message = mail_parser::MessageParser::new()
                     .parse(raw)
@@ -53,8 +64,11 @@ mod tests {
         let parsed = mail_parser::MessageParser::new().parse(raw).unwrap();
         let prepared = PreparedEmail::from_message(&parsed).unwrap();
         let direct = EmailBody::Mime(raw).prepare().unwrap();
-        assert_eq!(prepared.0, direct.0);
-        assert!(prepared.0.contains("<p>Message</p>"));
-        assert!(!prepared.0.contains("example()"));
+        assert_eq!(prepared.html, direct.html);
+        assert!(prepared.html.contains("<p>Message</p>"));
+        assert!(!prepared.html.contains("example()"));
+        assert!(prepared.text_only);
+        let layout = EmailBody::Html("<TABLE><tr><td>News").prepare().unwrap();
+        assert!(!layout.text_only);
     }
 }

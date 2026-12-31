@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::config::{Config, MessageActions};
+use crate::config::Config;
 use crate::features::{
     accounts::{self, Accounts},
     avatars::Avatars,
@@ -12,20 +12,42 @@ use crate::features::{
 };
 use crate::fl;
 use bulk::BulkAction;
+use chrome::WindowAction;
 use cosmic::Application;
-use cosmic::app::{Task, context_drawer};
+use cosmic::app::Task;
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::{Length, Subscription, window};
 use cosmic::prelude::*;
 use cosmic::widget::{self, about::About, menu, nav_bar, pane_grid};
+use style::Palette;
+
 mod bulk;
+pub mod chrome;
 mod shortcuts;
 mod sidebar;
+pub mod style;
 #[cfg(target_os = "linux")]
 mod tray;
 
 const SIDEBAR_COLLAPSE_WIDTH: f32 = 900.0;
-const SINGLE_PANE_WIDTH: f32 = 600.0;
+const SINGLE_PANE_WIDTH: f32 = 720.0;
+const MIN_LIST_WIDTH: f32 = 280.0;
+/// Enough for the reader's toolbar, which has the window buttons.
+const MIN_READER_WIDTH: f32 = 400.0;
+/// The panel's distance from the window's edges.
+const MARGIN: f32 = 8.0;
+const PANEL_RADIUS: f32 = 14.0;
+/// The space the folders take beside the panel.
+const SIDEBAR_WIDTH: f32 = 232.0;
+/// The width of the message list until its divider is dragged.
+const LIST_WIDTH: f32 = 384.0;
+/// The height of the reader's toolbar, which the side drawer leaves free so
+/// that the window buttons can always be reached.
+const TOOLBAR_HEIGHT: f32 = 56.0;
+/// How far the side drawer covers the strip that draws its edge.
+const DRAWER_OVERLAP: f32 = 16.0;
+/// How long quitting waits for the server to answer.
+const QUIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
 enum Pane {
@@ -50,6 +72,9 @@ pub enum MenuAction {
     AccountSettings(uuid::Uuid),
     /// Opens one account's rules.
     Rules(uuid::Uuid),
+    ToggleFolders,
+    Refresh,
+    Sort(mailbox::SortOrder),
     Quit,
 }
 
@@ -61,6 +86,9 @@ impl menu::Action for MenuAction {
             Self::Open(page) => Message::ToggleContextPage(*page),
             Self::AccountSettings(id) => Message::OpenAccountSettings(*id),
             Self::Rules(id) => Message::OpenRules(*id),
+            Self::ToggleFolders => Message::ToggleFolders,
+            Self::Refresh => Message::List(mailbox::Message::Refresh),
+            Self::Sort(order) => Message::List(mailbox::Message::Sort(*order)),
             Self::Quit => Message::ExitRequested,
         }
     }
@@ -107,7 +135,18 @@ pub enum Message {
     ToggleContextPage(ContextPage),
     CloseContext,
     ExitRequested,
+    /// The server took too long to answer; quit without waiting for it.
+    ExitNow,
+    /// The top of the main window was used as a title bar, or a window
+    /// button was pressed.
+    Window(WindowAction),
+    ToggleFolders,
     CloseWindow,
+    ComposerOpened(window::Id),
+    ComposerResized(window::Id),
+    ComposerMaximized(bool),
+    /// A message was sent, so the Sent folder has changed.
+    SyncSent,
     WindowOpened,
     WindowFocused(window::Id),
     WindowClosed(window::Id),
@@ -117,10 +156,8 @@ pub enum Message {
     LaunchUrl(String),
     SetLoadRemoteImages(bool),
     SetShowSenderPictures(bool),
-    SetHideFooter(bool),
     SetFetchSenderPhotos(bool),
     SenderPhoto(String, Option<cosmic::iced::widget::image::Handle>),
-    SetMessageActions(usize),
     CustomFolders(Vec<mailbox::CustomFolder>),
     SendAsInput(uuid::Uuid, String),
     SendAsSave(uuid::Uuid),
@@ -157,7 +194,17 @@ pub struct AppModel {
     composer: Composer,
     /// Unsaved send-as text per account, and whether it failed to validate.
     send_as_inputs: std::collections::BTreeMap<uuid::Uuid, (String, bool)>,
+    /// The composer's window, while it has one.
+    composer_window: Option<window::Id>,
+    composer_maximized: bool,
+    /// Waiting for the server to answer before quitting.
+    quitting: bool,
     panes: pane_grid::State<Pane>,
+    divider: pane_grid::Split,
+    /// The width of the message list, which stays the same as the window
+    /// is resized.
+    list_width: f32,
+    window_width: f32,
     narrow: bool,
     compact_sidebar: bool,
     checking_inbox: bool,
@@ -191,12 +238,14 @@ impl cosmic::Application for AppModel {
         &mut self.core
     }
 
-    fn init(core: cosmic::Core, _: Flags) -> (Self, Task<Message>) {
+    fn init(mut core: cosmic::Core, _: Flags) -> (Self, Task<Message>) {
+        // The app draws its own window buttons; see `chrome`.
+        core.window.show_headerbar = false;
+        core.window.border_padding = Some(0);
         let (mut panes, list) = pane_grid::State::new(Pane::Messages);
         let (_, divider) = panes
             .split(pane_grid::Axis::Vertical, list, Pane::Reader)
             .expect("the message list pane exists");
-        panes.resize(divider, 0.4);
 
         let config_handler = cosmic_config::Config::new(Self::APP_ID, Config::VERSION).ok();
         let (config, config_error) = match config_handler.as_ref().map(Config::get_entry) {
@@ -253,7 +302,13 @@ impl cosmic::Application for AppModel {
             search: Search::new(),
             composer,
             send_as_inputs: Default::default(),
+            composer_window: None,
+            composer_maximized: false,
+            quitting: false,
             panes,
+            divider,
+            list_width: LIST_WIDTH,
+            window_width: 1400.0,
             narrow: false,
             compact_sidebar: false,
             checking_inbox: false,
@@ -262,6 +317,7 @@ impl cosmic::Application for AppModel {
             counting_unread: false,
             unread_stale: false,
         };
+        app.fit_panes();
         app.mailbox.set_rules(app.config.rules.clone());
         let open = app.open_window();
         let load = app.reload_mail();
@@ -275,85 +331,6 @@ impl cosmic::Application for AppModel {
         (app, Task::batch([open, load, discover, availability]))
     }
 
-    fn header_start(&self) -> Vec<Element<'_, Message>> {
-        let menu_bar = menu::bar(vec![menu::Tree::with_children(
-            Element::from(widget::tooltip(
-                widget::button::icon(widget::icon::from_name("open-menu-symbolic"))
-                    .padding([4, 12])
-                    .class(cosmic::theme::Button::MenuRoot)
-                    .name(fl!("app-menu")),
-                widget::text(fl!("app-menu")),
-                widget::tooltip::Position::Bottom,
-            )),
-            menu::items(
-                &shortcuts::menu_bindings(),
-                vec![
-                    menu::Item::Button(
-                        fl!("manage-accounts"),
-                        None,
-                        MenuAction::Open(ContextPage::Accounts),
-                    ),
-                    menu::Item::Button(
-                        fl!("settings"),
-                        None,
-                        MenuAction::Open(ContextPage::Settings),
-                    ),
-                    menu::Item::Button(
-                        fl!("keyboard-shortcuts"),
-                        None,
-                        MenuAction::Open(ContextPage::Shortcuts),
-                    ),
-                    menu::Item::Button(fl!("about"), None, MenuAction::Open(ContextPage::About)),
-                    menu::Item::Button(fl!("mail-quit"), None, MenuAction::Quit),
-                ],
-            ),
-        )])
-        .item_width(menu::ItemWidth::Uniform(280))
-        .window_id_maybe(self.core.main_window_id())
-        .on_surface_action(Message::MenuSurface);
-        vec![menu_bar.into()]
-    }
-
-    fn header_center(&self) -> Vec<Element<'_, Message>> {
-        vec![self.search.view(self.narrow).map(Message::Search)]
-    }
-
-    fn header_end(&self) -> Vec<Element<'_, Message>> {
-        vec![self.composer.new_message_button().map(Message::Composer)]
-    }
-
-    fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Message>> {
-        if !self.core.window.show_context {
-            return None;
-        }
-        let mut drawer = match self.context_page {
-            ContextPage::Settings => {
-                context_drawer::context_drawer(self.settings(), Message::CloseContext)
-                    .title(fl!("settings"))
-            }
-            ContextPage::Accounts => {
-                { context_drawer::context_drawer(self.accounts_page(), Message::CloseContext) }
-                    .title(fl!("accounts"))
-            }
-            ContextPage::Rules => {
-                context_drawer::context_drawer(self.rules_page(), Message::CloseContext)
-                    .title(fl!("rules"))
-            }
-            ContextPage::Shortcuts => {
-                context_drawer::context_drawer(shortcuts::view(), Message::CloseContext)
-                    .title(fl!("keyboard-shortcuts"))
-            }
-            ContextPage::About => context_drawer::about(
-                &self.about,
-                |url| Message::LaunchUrl(url.to_owned()),
-                Message::CloseContext,
-            )
-            .title(fl!("about")),
-        };
-        drawer.content = widget::toaster(&self.toasts, drawer.content);
-        Some(drawer)
-    }
-
     fn nav_model(&self) -> Option<&nav_bar::Model> {
         Some(self.mailbox.nav_model())
     }
@@ -362,12 +339,7 @@ impl cosmic::Application for AppModel {
         if !self.core.nav_bar_active() {
             return None;
         }
-        Some(sidebar::view(
-            &self.mailbox,
-            self.core.is_condensed(),
-            self.core.main_window_id(),
-            self.drop_hover,
-        ))
+        Some(self.sidebar())
     }
 
     fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Message> {
@@ -388,6 +360,8 @@ impl cosmic::Application for AppModel {
             self.compact_sidebar = compact;
         }
         self.narrow = width < SINGLE_PANE_WIDTH;
+        self.window_width = width;
+        self.fit_panes();
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -405,11 +379,12 @@ impl cosmic::Application for AppModel {
             photos,
             accounts::changes().map(|()| Message::AccountsChanged),
             self.composer
-                .subscription(self.core.main_window_id())
+                .subscription(self.composer_window)
                 .map(Message::Composer),
             cosmic::iced::time::every(std::time::Duration::from_secs(60))
                 .map(|_| Message::CheckInbox),
             cosmic::iced::window::close_requests().map(Message::WindowCloseRequested),
+            cosmic::iced::window::resize_events().map(|(id, _)| Message::ComposerResized(id)),
             cosmic::iced::event::listen_with(|event, _, id| {
                 matches!(event, cosmic::iced::Event::Window(window::Event::Focused))
                     .then_some(Message::WindowFocused(id))
@@ -431,13 +406,18 @@ impl cosmic::Application for AppModel {
                     || self.is_editing_rule()
                 {
                     shortcuts::Scope::Account
-                } else if self.composer.is_open() {
-                    shortcuts::Scope::Composer
                 } else {
                     shortcuts::Scope::Mail
                 },
             )
             .map(Message::Shortcut),
+            // Without this check it would listen to no window in particular.
+            if self.composer_window.is_some() {
+                shortcuts::subscription(self.composer_window, shortcuts::Scope::Composer)
+                    .map(Message::Shortcut)
+            } else {
+                Subscription::none()
+            },
             self.watch_config(Self::APP_ID)
                 .map(|update| Message::ConfigUpdated(update.config)),
         ])
@@ -548,7 +528,7 @@ impl cosmic::Application for AppModel {
                             .forward(&mail, &details.text, &details.addressed_to)
                     }
                 };
-                return task.map(|message| Message::Composer(message).into());
+                return self.show_composer(task);
             }
             Message::ResolvePermanentDelete(confirmed) => {
                 if let Some(ids) = self.permanent_delete.take()
@@ -556,11 +536,7 @@ impl cosmic::Application for AppModel {
                     && self.mailbox.folder() == mailbox::Folder::Trash
                 {
                     self.mailbox.clear_checked();
-                    let tasks: Vec<_> = ids
-                        .into_iter()
-                        .map(|id| self.change_mail(id, mailbox::Change::DeletePermanently))
-                        .collect();
-                    return Task::batch(tasks);
+                    return self.change_all(&ids, mailbox::Change::DeletePermanently);
                 }
             }
             Message::Modifiers(modifiers) => self.modifiers = modifiers,
@@ -575,11 +551,7 @@ impl cosmic::Application for AppModel {
                 if ids.len() > 1 {
                     self.mailbox.clear_checked();
                 }
-                let tasks: Vec<_> = ids
-                    .into_iter()
-                    .map(|id| self.change_mail(id, mailbox::Change::Move(place.folder)))
-                    .collect();
-                return Task::batch(tasks);
+                return self.change_mail(&ids, mailbox::Change::Move(place.folder));
             }
             Message::OpenFolder(id) => {
                 return Task::done(cosmic::Action::Cosmic(cosmic::app::Action::NavBar(id)));
@@ -632,11 +604,21 @@ impl cosmic::Application for AppModel {
             }
             Message::CloseToast(id) => self.toasts.remove(id),
             Message::MenuSurface(action) => return cosmic::surface::surface_task(action),
+            Message::Composer(composer::Message::Window(action)) => {
+                return match (self.composer_window, action) {
+                    (Some(_), WindowAction::Close) => {
+                        self.update(Message::Composer(composer::Message::Close))
+                    }
+                    (Some(id), action) => self.window_action(id, action),
+                    (None, _) => Task::none(),
+                };
+            }
             Message::Composer(message) => {
-                if matches!(
+                let opens = matches!(
                     message,
                     composer::Message::Open | composer::Message::OpenDraft(_)
-                ) {
+                );
+                if opens {
                     self.row_compose_request = None;
                 }
                 // A new message is sent from the account open in the sidebar.
@@ -644,12 +626,55 @@ impl cosmic::Application for AppModel {
                     composer::Message::Open => composer::Message::OpenFrom(self.mailbox.account()),
                     message => message,
                 };
-                return self
+                let sent = matches!(message, composer::Message::Sent(_, Ok(())));
+                let task = self
                     .composer
-                    .update(message, &self.accounts.usable().unwrap_or_default())
-                    .map(|message| Message::Composer(message).into());
+                    .update(message, &self.accounts.usable().unwrap_or_default());
+                if opens {
+                    return self.show_composer(task);
+                }
+                let task = task.map(|message| Message::Composer(message).into());
+                // Servers save a copy in Sent shortly after sending.
+                let sync = if sent {
+                    Task::perform(
+                        tokio::time::sleep(std::time::Duration::from_secs(3)),
+                        |()| Message::SyncSent.into(),
+                    )
+                } else {
+                    Task::none()
+                };
+                return Task::batch([task, sync, self.close_composer_window()]);
             }
-            Message::ResizePanes(event) => self.panes.resize(event.split, event.ratio),
+            Message::ComposerOpened(id) => {
+                let title = self.set_window_title(fl!("new-message"), id);
+                return Task::batch([title, self.focus_composer()]);
+            }
+            Message::ComposerResized(id) => {
+                if self.composer_window == Some(id) {
+                    return window::is_maximized(id)
+                        .map(|maximized| Message::ComposerMaximized(maximized).into());
+                }
+            }
+            Message::ComposerMaximized(maximized) => self.composer_maximized = maximized,
+            Message::SyncSent => return self.sync_sent(),
+            Message::Window(WindowAction::Close) => return self.update(Message::CloseWindow),
+            Message::Window(action) => {
+                if let Some(id) = self.core.main_window_id() {
+                    return self.window_action(id, action);
+                }
+            }
+            Message::ToggleFolders => {
+                if self.core.is_condensed() {
+                    self.core.nav_bar_toggle_condensed();
+                } else {
+                    self.core.nav_bar_toggle();
+                }
+                self.fit_panes();
+            }
+            Message::ResizePanes(event) => {
+                self.list_width = event.ratio * self.panel_width();
+                self.fit_panes();
+            }
             Message::ToggleContextPage(page) => {
                 let show = self.context_page != page || !self.core.window.show_context;
                 self.context_page = page;
@@ -688,15 +713,21 @@ impl cosmic::Application for AppModel {
                 if self.core.main_window_is(id) {
                     return self.update(Message::CloseWindow);
                 }
+                if self.composer_window == Some(id) {
+                    return self.update(Message::Composer(composer::Message::Close));
+                }
             }
             Message::CloseWindow => {
-                if self.composer.prepare_to_exit()
-                    && let Some(id) = self.core.main_window_id()
-                {
-                    return window::close(id);
+                // The composer has a window of its own, which stays open.
+                if let Some(id) = self.core.main_window_id() {
+                    return Task::batch([self.release_moves(), window::close(id)]);
                 }
             }
             Message::WindowClosed(id) => {
+                if self.composer_window == Some(id) {
+                    self.composer_window = None;
+                    return self.update(Message::Composer(composer::Message::Close));
+                }
                 if self.core.main_window_is(id) {
                     self.core.set_main_window_id(None);
                     self.reader.release_window();
@@ -705,6 +736,9 @@ impl cosmic::Application for AppModel {
                     self.rules.close_dialog();
                     self.row_compose_request = None;
                     self.mailbox.cancel_sync();
+                    if self.quitting {
+                        return Task::none();
+                    }
                     return self.check_inbox();
                 }
             }
@@ -717,7 +751,7 @@ impl cosmic::Application for AppModel {
                     .mailbox
                     .refresh(&self.accounts)
                     .map(|message| Message::List(message).into());
-                return Task::batch([title, refresh, self.load_body()]);
+                return Task::batch([title, refresh, self.load_body(), self.sync_sent()]);
             }
             Message::CheckInbox => {
                 return Task::batch([
@@ -751,21 +785,36 @@ impl cosmic::Application for AppModel {
             #[cfg(target_os = "linux")]
             Message::Tray(tray::Event::Quit) => return self.update(Message::ExitRequested),
             Message::ExitRequested => {
-                return if self.composer.prepare_to_exit() {
-                    self.mailbox.cancel_sync();
-                    cosmic::iced::exit()
-                } else {
-                    Task::none()
-                };
+                if !self.composer.prepare_to_exit() {
+                    return Task::none();
+                }
+                self.mailbox.cancel_sync();
+                let release = self.release_moves();
+                if !self.mailbox.has_pending_changes() {
+                    return cosmic::iced::exit();
+                }
+                // Finish in the background what the server still has to be
+                // told, but not forever.
+                self.quitting = true;
+                let windows = [self.core.main_window_id(), self.composer_window.take()];
+                let close = windows.into_iter().flatten().map(window::close);
+                return Task::batch(close.chain([
+                    release,
+                    Task::perform(tokio::time::sleep(QUIT_TIMEOUT), |()| {
+                        Message::ExitNow.into()
+                    }),
+                ]));
+            }
+            Message::ExitNow => {
+                eprintln!("mail: quit before the server confirmed every change");
+                return cosmic::iced::exit();
             }
             Message::LaunchUrl(url) => {
                 let _ = open::that_detached(url);
             }
             Message::SetLoadRemoteImages(_)
             | Message::SetShowSenderPictures(_)
-            | Message::SetHideFooter(_)
-            | Message::SetFetchSenderPhotos(_)
-            | Message::SetMessageActions(_) => {
+            | Message::SetFetchSenderPhotos(_) => {
                 let Some(handler) = &self.config_handler else {
                     return Task::none();
                 };
@@ -774,18 +823,11 @@ impl cosmic::Application for AppModel {
                     Message::SetLoadRemoteImages(enabled) => {
                         config.set_load_remote_images(handler, enabled)
                     }
-                    Message::SetHideFooter(hidden) => config.set_hide_footer(handler, hidden),
                     Message::SetShowSenderPictures(enabled) => {
                         config.set_show_recipient_pictures(handler, enabled)
                     }
                     Message::SetFetchSenderPhotos(enabled) => {
                         config.set_fetch_sender_photos(handler, enabled)
-                    }
-                    Message::SetMessageActions(index) => {
-                        let Some(&style) = MessageActions::ALL.get(index) else {
-                            return Task::none();
-                        };
-                        config.set_message_actions(handler, style)
                     }
                     _ => unreachable!(),
                 };
@@ -844,140 +886,108 @@ impl cosmic::Application for AppModel {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let list = || {
-            self.mailbox
-                .view(
-                    self.search.query(),
-                    &self.composer.draft_rows(self.mailbox.account()),
-                    self.composer.draft_read_error(),
-                    self.config.show_recipient_pictures,
-                    self.sender_photos(),
-                    self.core.main_window_id(),
-                )
-                .map(Message::List)
-        };
         let reader = || {
             if self.mailbox.has_multiple_checked() {
-                return self.bulk_pane();
+                self.bulk_pane()
+            } else {
+                self.reader.view(self.shown()).map(Message::Reader)
             }
-            widget::container(
-                self.reader
-                    .view(
-                        self.mailbox.selected(),
-                        self.mailbox.folder(),
-                        self.narrow,
-                        &self.config,
-                        self.sender_photos(),
-                    )
-                    .map(Message::Reader),
-            )
-            .padding([0, 0, mailbox::CONTENT_GUTTER, 0])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
         };
         let content: Element<_> = if self.narrow {
             if self.reader.is_open() || self.mailbox.has_multiple_checked() {
                 reader()
             } else {
-                list()
+                self.list_pane()
             }
         } else {
             pane_grid::PaneGrid::new(&self.panes, |_, pane, _| {
                 pane_grid::Content::new(match pane {
-                    Pane::Messages => list(),
-                    Pane::Reader => reader(),
+                    Pane::Messages => self.list_pane(),
+                    Pane::Reader => widget::row::with_capacity(2)
+                        .push(
+                            widget::container(widget::space::vertical())
+                                .width(1)
+                                .height(Length::Fill)
+                                .class(style::surface(|_| [0.0; 4], |palette| palette.line)),
+                        )
+                        .push(reader())
+                        .into(),
                 })
             })
             .width(Length::Fill)
             .height(Length::Fill)
-            .spacing(5)
-            .min_size(200)
+            .spacing(0)
+            .min_size(MIN_LIST_WIDTH)
             .on_resize(8, Message::ResizePanes)
             .into()
         };
+        let mut panel = cosmic::iced::widget::Stack::new().push(content);
+        if let Some(drawer) = self.side_drawer() {
+            panel = panel.push(
+                widget::column::with_capacity(2)
+                    .push(widget::space::vertical().height(TOOLBAR_HEIGHT))
+                    .push(drawer),
+            );
+        }
+        let panel = widget::container(panel)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(style::surface(
+                |theme| [style::corner(theme, PANEL_RADIUS); 4],
+                |palette| palette.panel,
+            ));
+        let left = if self.core.nav_bar_active() {
+            0.0
+        } else {
+            MARGIN
+        };
+        let content = widget::container(panel).padding([MARGIN, MARGIN, MARGIN, left]);
 
         if self.core.window.show_context {
-            content
+            content.into()
         } else {
             widget::toaster(&self.toasts, content).into()
         }
     }
 
-    fn footer(&self) -> Option<Element<'_, Message>> {
-        if self.config.hide_footer {
-            return None;
+    fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        if self.composer_window != Some(id) {
+            return widget::space::horizontal().into();
         }
-
-        use mailbox::{Activity, FetchActivity};
-
-        let activity = self.mailbox.activity();
-        let label = match activity {
-            Activity::Changing => Some(fl!("mail-change-working")),
-            _ if self.composer.is_sending() => Some(fl!("message-sending")),
-            Activity::NoAccounts => Some(fl!("mail-status-no-accounts")),
-            Activity::SettingsError => Some(fl!("account-error-settings")),
-            Activity::SyncFailed => Some(fl!("mail-status-sync-failed")),
-            Activity::Idle if self.inbox_check_failed => Some(fl!("mail-status-inbox-failed")),
-            Activity::Idle => None,
-        };
-        let status: Element<_> = match label {
-            Some(label) => widget::text::caption(label).width(Length::Fill).into(),
-            None => widget::space::horizontal().width(Length::Fill).into(),
-        };
-
-        let fetching = match self.mailbox.fetch_activity() {
-            Some(FetchActivity::FetchingHeaders { fetched, total }) => Some((
-                fl!("mail-header-progress", fetched = fetched, total = total),
-                widget::determinate_linear(fetched as f32 / total as f32),
-            )),
-            Some(FetchActivity::Downloading { saved, total }) => Some((
-                fl!("mail-download-progress", saved = saved, total = total),
-                widget::determinate_linear(saved as f32 / total as f32),
-            )),
-            Some(FetchActivity::Checking) => {
-                Some((fl!("mail-refresh-syncing"), widget::indeterminate_linear()))
-            }
-            None if self.checking_inbox => {
-                Some((fl!("mail-checking-inbox"), widget::indeterminate_linear()))
-            }
-            None if self.reader.is_loading() || self.row_compose_request.is_some() => {
-                Some((fl!("mail-body-loading"), widget::indeterminate_linear()))
-            }
-            None => None,
-        };
-
-        let fetch_status = fetching
-            .map(|(label, progress)| (label, Some(progress)))
-            .or_else(|| {
-                (matches!(activity, Activity::Changing | Activity::Idle)
-                    && !self.inbox_check_failed)
-                    .then(|| (fl!("mail-status-idle"), None))
-            })
-            .map(|(label, progress)| {
-                widget::row::with_capacity(2)
-                    .push(
-                        widget::text::caption(label)
-                            .align_x(cosmic::iced::alignment::Horizontal::Right)
-                            .width(Length::Fill),
-                    )
-                    .push_maybe(progress.map(|bar| bar.width(Length::Fixed(80.0))))
-                    .align_y(cosmic::iced::Alignment::Center)
-                    .spacing(12)
-                    .width(Length::Fill)
-            });
-
-        Some(
-            widget::container(
-                widget::row::with_capacity(2)
-                    .push(status)
-                    .push_maybe(fetch_status)
-                    .align_y(cosmic::iced::Alignment::Center)
-                    .spacing(12),
-            )
-            .padding([0, mailbox::CONTENT_GUTTER])
-            .into(),
-        )
+        let accounts = self.accounts.usable().unwrap_or_default();
+        let maximized = self.composer_maximized;
+        let content = self
+            .composer
+            .view(&accounts, maximized, self.sender_photos())
+            .map(Message::Composer);
+        widget::container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .class(cosmic::theme::Container::custom(move |theme| {
+                let palette = Palette::of(theme);
+                // See-through if the desktop is set to frosted windows.
+                let background: cosmic::iced::Color =
+                    theme.cosmic().background(theme.transparent).base.into();
+                // The same corners as libcosmic gives the main window.
+                let radius = theme.cosmic().radius_s();
+                let radius = if maximized {
+                    [0.0; 4]
+                } else {
+                    radius.map(|radius| if radius < 4.0 { radius } else { radius + 4.0 })
+                };
+                cosmic::iced::widget::container::Style {
+                    background: Some(background.into()),
+                    text_color: Some(palette.ink),
+                    icon_color: Some(palette.ink),
+                    border: cosmic::iced::Border {
+                        color: theme.cosmic().bg_divider().into(),
+                        width: if maximized { 0.0 } else { 1.0 },
+                        radius: radius.into(),
+                    },
+                    ..Default::default()
+                }
+            }))
+            .into()
     }
 
     fn on_app_exit(&mut self) -> Option<Message> {
@@ -985,8 +995,7 @@ impl cosmic::Application for AppModel {
     }
 
     fn on_close_requested(&self, id: window::Id) -> Option<Message> {
-        self.core
-            .main_window_is(id)
+        (self.core.main_window_is(id) || self.composer_window == Some(id))
             .then_some(Message::WindowClosed(id))
     }
 
@@ -1001,6 +1010,13 @@ impl cosmic::Application for AppModel {
     }
 
     fn on_escape(&mut self) -> Task<Message> {
+        if self.composer_window.is_some() && self.core.focused_window() == self.composer_window {
+            return self.update(Message::Composer(if self.composer.confirms_discard() {
+                composer::Message::ConfirmDiscard(false)
+            } else {
+                composer::Message::Close
+            }));
+        }
         if self.permanent_delete.take().is_some()
             || self.folder_delete.take().is_some()
             || self.rules.close_dialog()
@@ -1022,12 +1038,13 @@ impl cosmic::Application for AppModel {
         {
             return self.update(Message::Accounts(accounts::Message::AddOnlineClose));
         }
-        if self.composer.is_open() {
-            return self.update(Message::Composer(composer::Message::Close));
-        }
         if self.core.window.show_context {
             self.set_show_context(false);
             return Task::none();
+        }
+        if self.search.is_open() {
+            self.search.clear();
+            return self.refresh_list();
         }
         if self.mailbox.clear_checked() {
             return Task::none();
@@ -1076,16 +1093,165 @@ impl cosmic::Application for AppModel {
                     .into(),
             );
         }
-        if let Some(dialog) = self.rules.dialog(self.account_rules()) {
-            return Some(dialog.map(Message::Rules));
-        }
-        self.composer
-            .dialog(&self.accounts.usable().unwrap_or_default())
-            .map(|dialog| dialog.map(Message::Composer))
+        self.rules
+            .dialog(self.account_rules())
+            .map(|dialog| dialog.map(Message::Rules))
     }
 }
 
 impl AppModel {
+    /// The settings, accounts and other pages that slide over the panel.
+    fn side_drawer(&self) -> Option<Element<'_, Message>> {
+        if !self.core.window.show_context {
+            return None;
+        }
+        let (title, content) = match self.context_page {
+            ContextPage::Settings => (fl!("settings"), self.settings()),
+            ContextPage::Accounts => (fl!("accounts"), self.accounts_page()),
+            ContextPage::Rules => (fl!("rules"), self.rules_page()),
+            ContextPage::Shortcuts => (fl!("keyboard-shortcuts"), shortcuts::view()),
+            ContextPage::About => (
+                fl!("about"),
+                widget::about(&self.about, |url| Message::LaunchUrl(url.to_owned())),
+            ),
+        };
+        let width = (self.panel_width() - 136.0).clamp(344.0, 480.0);
+        let drawer = widget::context_drawer(
+            Some(title.into()),
+            None,
+            None,
+            None,
+            Message::CloseContext,
+            widget::container(widget::space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill),
+            widget::toaster(&self.toasts, content),
+            width,
+        );
+        // The drawer has the panel's colour, so a line marks its edge. The line's strip carries on
+        // under the drawer, or rounding could leave a gap between them that shows the message.
+        let edge = widget::row::with_capacity(3)
+            .push(widget::space::horizontal())
+            .push(
+                widget::container(
+                    widget::container(widget::space::vertical())
+                        .width(1)
+                        .height(Length::Fill)
+                        .class(style::surface(|_| [0.0; 4], |palette| palette.line)),
+                )
+                .width(1.0 + DRAWER_OVERLAP)
+                .height(Length::Fill)
+                .class(style::surface(|_| [0.0; 4], |palette| palette.panel)),
+            )
+            .push(widget::space::horizontal().width(width - DRAWER_OVERLAP));
+        Some(
+            cosmic::iced::widget::Stack::new()
+                .push(edge)
+                .push(drawer)
+                .into(),
+        )
+    }
+
+    /// The width of the panel with the list and the reader.
+    fn panel_width(&self) -> f32 {
+        let left = if self.core.nav_bar_active() {
+            SIDEBAR_WIDTH
+        } else {
+            MARGIN
+        };
+        (self.window_width - left - MARGIN).max(1.0)
+    }
+
+    /// Keeps the list as wide as it was when the panel's width changes.
+    fn fit_panes(&mut self) {
+        let panel = self.panel_width();
+        let most = (panel - MIN_READER_WIDTH).max(MIN_LIST_WIDTH);
+        let width = self.list_width.clamp(MIN_LIST_WIDTH, most);
+        self.panes
+            .resize(self.divider, (width / panel).clamp(0.1, 0.9));
+    }
+
+    fn window_action(&self, id: window::Id, action: WindowAction) -> Task<Message> {
+        match action {
+            WindowAction::Drag => self.core.drag(Some(id)),
+            WindowAction::Maximize => self.core.toggle_maximize(Some(id)),
+            WindowAction::Minimize => self.core.minimize(Some(id)),
+            WindowAction::Close => window::close(id),
+            WindowAction::Menu => window::show_system_menu(id),
+        }
+    }
+
+    /// The reader's own addresses: every account's, and their aliases.
+    fn own_addresses(&self) -> Vec<String> {
+        let aliases = self.config.send_as.values().flatten().cloned();
+        let accounts = self.accounts.usable_vec().into_iter();
+        accounts
+            .map(|account| account.email)
+            .chain(aliases)
+            .collect()
+    }
+
+    fn shown(&self) -> reader::Shown<'_> {
+        reader::Shown {
+            conversation: self.mailbox.conversation(),
+            current: self.mailbox.current(),
+            folder: self.mailbox.folder(),
+            own: self.own_addresses(),
+            narrow: self.narrow,
+            maximized: self.core.window.is_maximized,
+            pictures: self.config.show_recipient_pictures,
+            photos: self.sender_photos(),
+        }
+    }
+
+    /// Runs a task that starts a message, and shows the composer's window.
+    fn show_composer(&mut self, task: cosmic::Task<composer::Message>) -> Task<Message> {
+        let task = task.map(|message| Message::Composer(message).into());
+        if !self.composer.is_open() {
+            return task;
+        }
+        if let Some(id) = self.composer_window {
+            return Task::batch([task, window::gain_focus(id), self.focus_composer()]);
+        }
+        let (id, open) = window::open(window::Settings {
+            size: cosmic::iced::Size::new(760.0, 600.0),
+            min_size: Some(cosmic::iced::Size::new(420.0, 380.0)),
+            ..window_settings()
+        });
+        self.composer_window = Some(id);
+        self.composer_maximized = false;
+        Task::batch([task, open.map(|id| Message::ComposerOpened(id).into())])
+    }
+
+    fn focus_composer(&self) -> Task<Message> {
+        self.composer
+            .focus()
+            .map(|message| Message::Composer(message).into())
+    }
+
+    /// Closes the composer's window once its message is sent or put away.
+    fn close_composer_window(&mut self) -> Task<Message> {
+        if self.composer.is_open() {
+            return Task::none();
+        }
+        self.composer_window
+            .take()
+            .map_or_else(Task::none, window::close)
+    }
+
+    /// Tells the server about a move that could still be undone.
+    fn release_moves(&mut self) -> Task<Message> {
+        self.mailbox
+            .release_now(&self.accounts)
+            .map(|message| Message::List(message).into())
+    }
+
+    fn sync_sent(&self) -> Task<Message> {
+        self.mailbox
+            .sync_sent(&self.accounts)
+            .map(|message| Message::List(message).into())
+    }
+
     fn sender_photos(&self) -> Option<&Avatars> {
         (self.core.main_window_id().is_some()
             && self.config.show_recipient_pictures
@@ -1102,22 +1268,6 @@ impl AppModel {
                         .map(|_| Message::SetLoadRemoteImages),
                 ),
             ),
-        );
-        preferences = preferences.add(
-            widget::settings::item::builder(fl!("mail-hide-footer")).control(
-                widget::toggler(self.config.hide_footer)
-                    .on_toggle_maybe(self.config_handler.as_ref().map(|_| Message::SetHideFooter)),
-            ),
-        );
-        let selected = MessageActions::ALL
-            .iter()
-            .position(|&style| style == self.config.message_actions);
-        preferences = preferences.add(
-            widget::settings::item::builder(fl!("message-actions")).control(widget::dropdown(
-                MessageActions::ALL.map(MessageActions::label).to_vec(),
-                selected,
-                Message::SetMessageActions,
-            )),
         );
         preferences = preferences.add(
             widget::settings::item::builder(fl!("show-sender-pictures")).control(
@@ -1340,7 +1490,6 @@ impl AppModel {
             Action::Menu(action) => menu::Action::message(&action),
             Action::NewMessage => Message::Composer(composer::Message::Open),
             Action::Search => Message::Search(search::Message::Focus),
-            Action::Refresh => Message::List(mailbox::Message::Refresh),
             Action::CloseWindow => Message::CloseWindow,
             Action::Folder(folder) => {
                 return self
@@ -1375,16 +1524,35 @@ impl AppModel {
                 return self.bulk(bulk);
             }
             action => {
-                let Some(mail) = self.mailbox.selected() else {
+                let Some(mail) = self.mailbox.current() else {
                     return Task::none();
+                };
+                // A sent reply in the conversation isn't in this folder, so
+                // only the reader can act on it.
+                if self.mailbox.message(&mail.id).is_none() {
+                    match action {
+                        Action::Reply => return self.update_reader(reader::Message::Reply),
+                        Action::Forward => return self.update_reader(reader::Message::Forward),
+                        Action::CopySender => {
+                            return cosmic::iced::clipboard::write(mail.address.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                let row = self.mailbox.selected().unwrap_or(mail);
+                let id = match action {
+                    Action::Reply | Action::Forward | Action::CopySender => mail.id.clone(),
+                    _ => row.id.clone(),
                 };
                 let row_action = match action {
                     Action::Reply => RowAction::Compose(ComposeAction::Reply),
                     Action::Forward => RowAction::Compose(ComposeAction::Forward),
                     Action::CopySender if !mail.address.is_empty() => RowAction::CopySender,
-                    Action::ToggleRead => RowAction::Change(mailbox::Change::Seen(mail.unread)),
+                    Action::ToggleRead => {
+                        RowAction::Change(mailbox::Change::Seen(self.is_unread(&id)))
+                    }
                     Action::ToggleStar => {
-                        RowAction::Change(mailbox::Change::Flagged(!mail.flagged))
+                        RowAction::Change(mailbox::Change::Flagged(!self.is_starred(&id)))
                     }
                     Action::Move(mailbox::Folder::Trash)
                         if self.mailbox.folder() == mailbox::Folder::Trash =>
@@ -1396,7 +1564,7 @@ impl AppModel {
                     }
                     _ => return Task::none(),
                 };
-                return self.update_row(mail.id.clone(), row_action);
+                return self.update_row(id, row_action);
             }
         };
         self.update(message)
@@ -1408,7 +1576,11 @@ impl AppModel {
                 self.search.set_query(query);
                 self.refresh_list()
             }
-            search::Message::Focus => self
+            search::Message::Toggle if self.search.is_open() => {
+                self.search.clear();
+                self.refresh_list()
+            }
+            search::Message::Focus | search::Message::Toggle => self
                 .search
                 .focus()
                 .map(|message| Message::Search(message).into()),
@@ -1434,6 +1606,9 @@ impl AppModel {
                 let toast = outcome
                     .error
                     .map_or_else(Task::none, |error| self.mail_action_error(error.text()));
+                if self.quitting && !self.mailbox.has_pending_changes() {
+                    return cosmic::iced::exit();
+                }
                 let reader = if outcome.reload_reader {
                     self.reader.set_open(true);
                     self.load_body()
@@ -1451,14 +1626,23 @@ impl AppModel {
             mailbox::Message::MenuSurface(action) => {
                 return cosmic::surface::surface_task(action.map(Message::List));
             }
-            mailbox::Message::ToggleThread(key) => {
-                let query = self.search.query();
-                let selection = self.mailbox.toggle_thread(key, query).or_else(|| {
-                    self.mailbox
-                        .selection_for(query, self.composer.draft_count(self.mailbox.account()))
-                });
-                return self.select(selection);
+            mailbox::Message::Release(batch) => {
+                return self
+                    .mailbox
+                    .release(&self.accounts, batch)
+                    .map(|message| Message::List(message).into());
             }
+            mailbox::Message::Undo => {
+                if self.mailbox.undo() {
+                    self.reader.set_open(true);
+                    return self.load_body();
+                }
+            }
+            mailbox::Message::Sent(account, contents) => {
+                self.mailbox.set_sent(account, contents);
+                return self.load_summaries();
+            }
+            mailbox::Message::Summarised(id, summary) => self.mailbox.summarise(&id, &summary),
             mailbox::Message::Select(id) => {
                 let extend = if self.modifiers.control() {
                     Some(mailbox::Extend::Toggle)
@@ -1522,7 +1706,7 @@ impl AppModel {
                     .mailbox
                     .refresh(&self.accounts)
                     .map(|message| Message::List(message).into());
-                return Task::batch([refresh, self.discover_folders()]);
+                return Task::batch([refresh, self.discover_folders(), self.sync_sent()]);
             }
             mailbox::Message::Sort(order) => {
                 let scroll = self.mailbox.set_sort_order(order);
@@ -1619,10 +1803,10 @@ impl AppModel {
                 let task = self.select(self.mailbox.message_index(&id));
                 Task::batch([task, self.open_selected()])
             }
-            RowAction::Change(change) => self.change_mail(id, change),
+            RowAction::Change(change) => self.change_mail(&[id], change),
             RowAction::ConfirmPermanentDelete => {
                 if self.mailbox.folder() == mailbox::Folder::Trash {
-                    self.permanent_delete = Some(vec![id]);
+                    self.permanent_delete = Some(self.mailbox.conversation_ids(&id));
                 }
                 Task::none()
             }
@@ -1636,9 +1820,10 @@ impl AppModel {
             }
             RowAction::ComposeToSender => {
                 self.row_compose_request = None;
-                self.composer
-                    .compose_to(mail.address.clone(), Some(id.account))
-                    .map(|message| Message::Composer(message).into())
+                let task = self
+                    .composer
+                    .compose_to(mail.address.clone(), Some(id.account));
+                self.show_composer(task)
             }
             RowAction::Compose(action) => {
                 let Some(account) = self
@@ -1700,31 +1885,42 @@ impl AppModel {
             reader::Message::AttachmentSaved(Ok(())) => {}
             reader::Message::Retry => return self.load_body(),
             reader::Message::Loaded(request, result) => {
-                self.reader
-                    .finish_load(request, result, self.config.load_remote_images);
+                if let Some((id, summary)) =
+                    self.reader
+                        .finish_load(request, result, self.config.load_remote_images)
+                {
+                    self.mailbox.summarise(&id, &summary);
+                }
             }
+            reader::Message::Unfold(id) => {
+                self.mailbox.open_message(id);
+                return self.load_body();
+            }
+            reader::Message::UnfoldAll => self.reader.set_unfolded(true),
+            reader::Message::Window(action) => return self.update(Message::Window(action)),
             reader::Message::Reply => {
                 self.row_compose_request = None;
-                if let Some(mail) = self.mailbox.selected() {
-                    return self
-                        .composer
-                        .reply(
-                            mail,
-                            self.reader.reply_address(mail),
-                            self.reader.message_id(),
-                            self.reader.forward_text(),
-                            self.reader.addressed_to(),
-                        )
-                        .map(|message| Message::Composer(message).into());
+                if let Some(mail) = self.mailbox.current() {
+                    let own = self.own_addresses();
+                    let task = self.composer.reply(
+                        mail,
+                        self.reader.reply_address(mail, &own),
+                        self.reader.message_id(),
+                        self.reader.forward_text(),
+                        self.reader.addressed_to(),
+                    );
+                    return self.show_composer(task);
                 }
             }
             reader::Message::Forward => {
                 self.row_compose_request = None;
-                if let Some(mail) = self.mailbox.selected() {
-                    return self
-                        .composer
-                        .forward(mail, self.reader.forward_text(), self.reader.addressed_to())
-                        .map(|message| Message::Composer(message).into());
+                if let Some(mail) = self.mailbox.current() {
+                    let task = self.composer.forward(
+                        mail,
+                        self.reader.forward_text(),
+                        self.reader.addressed_to(),
+                    );
+                    return self.show_composer(task);
                 }
             }
             reader::Message::CopyAddress(address) => {
@@ -1732,17 +1928,15 @@ impl AppModel {
             }
             reader::Message::OpenMailto(url) => {
                 let account = self.mailbox.selected().map(|mail| mail.id.account);
-                return self
+                let task = self
                     .composer
-                    .compose_mailto(&url, account, self.reader.addressed_to())
-                    .map(|message| Message::Composer(message).into());
+                    .compose_mailto(&url, account, self.reader.addressed_to());
+                return self.show_composer(task);
             }
             reader::Message::ComposeTo(address) => {
                 let account = self.mailbox.selected().map(|mail| mail.id.account);
-                return self
-                    .composer
-                    .compose_to(address, account)
-                    .map(|message| Message::Composer(message).into());
+                let task = self.composer.compose_to(address, account);
+                return self.show_composer(task);
             }
             reader::Message::ConfirmPermanentDelete => {
                 if let Some(mail) = self.mailbox.selected() {
@@ -1759,20 +1953,11 @@ impl AppModel {
         if let Some(id) = self.core.main_window_id() {
             return window::gain_focus(id);
         }
-        let settings = window::Settings {
+        let (id, open) = window::open(window::Settings {
             size: cosmic::iced::Size::new(1400.0, 900.0),
             min_size: Some(cosmic::iced::Size::new(360.0, 180.0)),
-            decorations: false,
-            transparent: true,
-            exit_on_close_request: false,
-            #[cfg(target_os = "linux")]
-            platform_specific: window::settings::PlatformSpecific {
-                application_id: Self::APP_ID.to_owned(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let (id, open) = window::open(settings);
+            ..window_settings()
+        });
         self.core.set_main_window_id(Some(id));
         open.map(|_| Message::WindowOpened.into())
     }
@@ -1788,7 +1973,7 @@ impl AppModel {
             .flatten();
         let refresh = if open_inbox.is_some() {
             self.mailbox
-                .poll_inbox(&self.accounts)
+                .poll_inbox(&self.accounts, self.core.main_window_id().is_some())
                 .map(|message| Message::List(message).into())
         } else {
             Task::none()
@@ -1850,8 +2035,14 @@ impl AppModel {
         self.mailbox.set_accounts(&self.accounts.usable_vec());
         let reload = self.mailbox.reload(&self.accounts);
         self.reader.set_open(false);
+        let sent = if self.mailbox.lacks_sent() {
+            self.sync_sent()
+        } else {
+            Task::none()
+        };
         Task::batch([
             reload.map(|message| Message::List(message).into()),
+            sent,
             self.load_body(),
             self.mailbox
                 .scroll_to(0.0)
@@ -1883,33 +2074,105 @@ impl AppModel {
         if self.core.main_window_id().is_none() {
             return Task::none();
         }
-        self.reader
-            .load(self.mailbox.selected(), &self.accounts)
-            .map(|message| Message::Reader(message).into())
+        let current = self.mailbox.current();
+        // Another message of the same conversation keeps it unfolded.
+        let same = self.reader.mail().is_some_and(|open| {
+            let mut conversation = self.mailbox.conversation().into_iter();
+            conversation.any(|mail| mail.id == *open)
+        });
+        if !same {
+            self.reader.set_unfolded(false);
+        }
+        let load = self
+            .reader
+            .load(current, &self.accounts)
+            .map(|message| Message::Reader(message).into());
+        Task::batch([load, self.load_summaries()])
+    }
+
+    /// Reads the first line of the open conversation's other messages, for
+    /// those that aren't known yet.
+    fn load_summaries(&self) -> Task<Message> {
+        /// Enough to fill the reader; the rest are folded away.
+        const MOST: usize = 12;
+
+        if self.core.main_window_id().is_none() {
+            return Task::none();
+        }
+        let open = self.reader.mail();
+        let missing = self.mailbox.conversation().into_iter().rev();
+        let tasks = missing
+            .filter(|mail| mail.preview.is_none() && open != Some(&mail.id))
+            .take(MOST)
+            .filter_map(|mail| {
+                let account = self.usable_account(mail.id.account)?;
+                let id = mail.id.clone();
+                let load = mailbox::remote::summary(account, id.clone());
+                Some(Task::perform(load, move |result| match result {
+                    Ok(summary) => {
+                        Message::List(mailbox::Message::Summarised(id.clone(), summary)).into()
+                    }
+                    Err(_) => cosmic::Action::None,
+                }))
+            });
+        Task::batch(tasks)
     }
 
     fn open_selected(&mut self) -> Task<Message> {
-        let Some(mail) = self.mailbox.selected() else {
+        let Some(id) = self.mailbox.selected().map(|mail| mail.id.clone()) else {
             return Task::none();
         };
         self.reader.set_open(true);
-        if mail.unread {
-            self.change_selected(mailbox::Change::Seen(true))
+        if self.is_unread(&id) {
+            self.change_mail(&[id], mailbox::Change::Seen(true))
         } else {
             Task::none()
         }
     }
 
     fn change_selected(&mut self, change: mailbox::Change) -> Task<Message> {
-        if let Some(mail) = self.mailbox.selected() {
-            self.change_mail(mail.id.clone(), change)
-        } else {
-            Task::none()
+        match self.mailbox.selected().map(|mail| mail.id.clone()) {
+            Some(id) => self.change_mail(&[id], change),
+            None => Task::none(),
         }
     }
 
-    fn change_mail(&mut self, id: mailbox::MailId, change: mailbox::Change) -> Task<Message> {
-        let (request, closes_reader) = self.mailbox.request_change(&self.accounts, id, change);
+    /// Whether any message in the conversation of `id` is unread.
+    fn is_unread(&self, id: &mailbox::MailId) -> bool {
+        self.any_in_conversation(id, |mail| mail.unread)
+    }
+
+    fn is_starred(&self, id: &mailbox::MailId) -> bool {
+        self.any_in_conversation(id, |mail| mail.flagged)
+    }
+
+    fn any_in_conversation(
+        &self,
+        id: &mailbox::MailId,
+        test: impl Fn(&mailbox::Mail) -> bool,
+    ) -> bool {
+        let ids = self.mailbox.conversation_ids(id);
+        ids.iter()
+            .filter_map(|id| self.mailbox.message(id))
+            .any(test)
+    }
+
+    /// Makes a change to the conversations of `ids`.
+    fn change_mail(&mut self, ids: &[mailbox::MailId], change: mailbox::Change) -> Task<Message> {
+        let mut targets = Vec::new();
+        for id in ids {
+            for target in self.mailbox.change_targets(id, change) {
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
+        self.change_all(&targets, change)
+    }
+
+    /// Makes a change to exactly these messages.
+    fn change_all(&mut self, ids: &[mailbox::MailId], change: mailbox::Change) -> Task<Message> {
+        let (request, closes_reader) = self.mailbox.request_changes(&self.accounts, ids, change);
         let request = request.map(|message| Message::List(message).into());
         if closes_reader {
             self.reader.set_open(false);
@@ -1930,6 +2193,21 @@ impl AppModel {
         self.toasts
             .push(widget::Toast::new(error))
             .map(cosmic::action::app)
+    }
+}
+
+/// The settings the app's windows share.
+fn window_settings() -> window::Settings {
+    window::Settings {
+        decorations: false,
+        transparent: true,
+        exit_on_close_request: false,
+        #[cfg(target_os = "linux")]
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: AppModel::APP_ID.to_owned(),
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }
 
