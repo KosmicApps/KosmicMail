@@ -7,6 +7,7 @@ use crate::features::{
     composer::{self, Composer},
     mailbox::{self, Mailbox},
     reader::{self, Reader},
+    rules::{self, Rules},
     search::{self, Search},
 };
 use crate::fl;
@@ -38,6 +39,8 @@ pub enum ContextPage {
     Accounts,
     About,
     Shortcuts,
+    /// One account's rules.
+    Rules,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,6 +48,8 @@ pub enum MenuAction {
     Open(ContextPage),
     /// Opens one account's settings page.
     AccountSettings(uuid::Uuid),
+    /// Opens one account's rules.
+    Rules(uuid::Uuid),
     Quit,
 }
 
@@ -55,6 +60,7 @@ impl menu::Action for MenuAction {
         match self {
             Self::Open(page) => Message::ToggleContextPage(*page),
             Self::AccountSettings(id) => Message::OpenAccountSettings(*id),
+            Self::Rules(id) => Message::OpenRules(*id),
             Self::Quit => Message::ExitRequested,
         }
     }
@@ -88,6 +94,8 @@ pub enum Message {
     FolderDeleted(mailbox::Place, Result<(), mailbox::remote::Error>),
     MenuSurface(cosmic::surface::Action<Message>),
     OpenAccountSettings(uuid::Uuid),
+    OpenRules(uuid::Uuid),
+    Rules(rules::Message),
     RowComposeLoaded {
         request: uuid::Uuid,
         action: mailbox::ComposeAction,
@@ -104,7 +112,7 @@ pub enum Message {
     WindowFocused(window::Id),
     WindowClosed(window::Id),
     CheckInbox,
-    InboxChecked(bool),
+    InboxChecked(mailbox::remote::InboxCheck),
     WindowCloseRequested(window::Id),
     LaunchUrl(String),
     SetLoadRemoteImages(bool),
@@ -133,6 +141,7 @@ pub struct AppModel {
     mailbox: Mailbox,
     avatars: Avatars,
     reader: Reader,
+    rules: Rules,
     toasts: widget::Toasts<Message>,
     row_compose_request: Option<uuid::Uuid>,
     /// Messages in Trash waiting for permanent deletion to be confirmed.
@@ -234,6 +243,7 @@ impl cosmic::Application for AppModel {
             mailbox: Mailbox::new(),
             avatars: Avatars::default(),
             reader: Reader::new(),
+            rules: Rules::default(),
             toasts: widget::Toasts::new(Message::CloseToast),
             row_compose_request: None,
             permanent_delete: None,
@@ -252,6 +262,7 @@ impl cosmic::Application for AppModel {
             counting_unread: false,
             unread_stale: false,
         };
+        app.mailbox.set_rules(app.config.rules.clone());
         let open = app.open_window();
         let load = app.reload_mail();
         // Load the saved accounts themselves, not only which ones are
@@ -323,6 +334,10 @@ impl cosmic::Application for AppModel {
             ContextPage::Accounts => {
                 { context_drawer::context_drawer(self.accounts_page(), Message::CloseContext) }
                     .title(fl!("accounts"))
+            }
+            ContextPage::Rules => {
+                context_drawer::context_drawer(self.rules_page(), Message::CloseContext)
+                    .title(fl!("rules"))
             }
             ContextPage::Shortcuts => {
                 context_drawer::context_drawer(shortcuts::view(), Message::CloseContext)
@@ -413,6 +428,7 @@ impl cosmic::Application for AppModel {
                 if self.core.window.show_context
                     && self.context_page == ContextPage::Accounts
                     && self.accounts.is_editing()
+                    || self.is_editing_rule()
                 {
                     shortcuts::Scope::Account
                 } else if self.composer.is_open() {
@@ -653,6 +669,12 @@ impl cosmic::Application for AppModel {
                     self.update(Message::Accounts(accounts::Message::Discover)),
                 ]);
             }
+            Message::OpenRules(id) => {
+                self.rules.open(id);
+                self.context_page = ContextPage::Rules;
+                self.set_show_context(true);
+            }
+            Message::Rules(message) => return self.update_rules(message),
             Message::WindowFocused(id) => {
                 if self.core.main_window_is(id)
                     && self.core.window.show_context
@@ -680,6 +702,7 @@ impl cosmic::Application for AppModel {
                     self.reader.release_window();
                     self.permanent_delete = None;
                     self.folder_delete = None;
+                    self.rules.close_dialog();
                     self.row_compose_request = None;
                     self.mailbox.cancel_sync();
                     return self.check_inbox();
@@ -712,12 +735,15 @@ impl cosmic::Application for AppModel {
                     return self.refresh_unread();
                 }
             }
-            Message::InboxChecked(success) => {
+            Message::InboxChecked(check) => {
                 self.checking_inbox = false;
-                self.inbox_check_failed = !success;
-                if !success {
+                self.inbox_check_failed = !check.succeeded;
+                if !check.succeeded {
                     self.inbox_retry_at =
                         tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+                }
+                if check.sorted {
+                    return self.refresh_unread();
                 }
             }
             #[cfg(target_os = "linux")]
@@ -975,8 +1001,14 @@ impl cosmic::Application for AppModel {
     }
 
     fn on_escape(&mut self) -> Task<Message> {
-        if self.permanent_delete.take().is_some() || self.folder_delete.take().is_some() {
+        if self.permanent_delete.take().is_some()
+            || self.folder_delete.take().is_some()
+            || self.rules.close_dialog()
+        {
             return Task::none();
+        }
+        if self.is_editing_rule() {
+            return self.update_rules(rules::Message::CloseEditor);
         }
         if self.core.window.show_context
             && self.context_page == ContextPage::Accounts
@@ -1043,6 +1075,9 @@ impl cosmic::Application for AppModel {
                     )
                     .into(),
             );
+        }
+        if let Some(dialog) = self.rules.dialog(self.account_rules()) {
+            return Some(dialog.map(Message::Rules));
         }
         self.composer
             .dialog(&self.accounts.usable().unwrap_or_default())
@@ -1142,6 +1177,107 @@ impl AppModel {
         }
     }
 
+    /// The saved rules of the account whose Rules page is open.
+    fn account_rules(&self) -> &[rules::Rule] {
+        self.rules
+            .account()
+            .and_then(|account| self.config.rules.get(&account))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn is_editing_rule(&self) -> bool {
+        self.core.window.show_context
+            && self.context_page == ContextPage::Rules
+            && self.rules.is_editing()
+    }
+
+    fn rules_page(&self) -> Element<'_, Message> {
+        let account = self.rules.account();
+        let folders: Vec<_> = account.map_or_else(Vec::new, |account| {
+            self.mailbox.account_folders(account).collect()
+        });
+        let email = account
+            .and_then(|id| {
+                let accounts = self.accounts.usable().unwrap_or_default();
+                accounts.iter().find(|account| account.id == id)
+            })
+            .map_or("", |account| account.email.as_str());
+        self.rules
+            .view(
+                email,
+                self.account_rules(),
+                &folders,
+                self.config_handler.is_some(),
+            )
+            .map(Message::Rules)
+    }
+
+    fn update_rules(&mut self, message: rules::Message) -> Task<Message> {
+        use rules::Effect;
+
+        let saved = self.account_rules().to_vec();
+        match self.rules.update(message, &saved) {
+            Effect::None => Task::none(),
+            Effect::Save(account, rules) => {
+                let mut all = self.config.rules.clone();
+                if rules.is_empty() {
+                    all.remove(&account);
+                } else {
+                    all.insert(account, rules);
+                }
+                let mut config = self.config.clone();
+                let stored = self
+                    .config_handler
+                    .as_ref()
+                    .is_some_and(|handler| config.set_rules(handler, all).is_ok());
+                self.config_error = !stored;
+                if !stored {
+                    // The editor stays open, so nothing typed is lost.
+                    return self.mail_action_error(fl!("settings-error"));
+                }
+                self.apply_config(config);
+                self.rules.open(account);
+                Task::none()
+            }
+            Effect::Find(id) => {
+                let Some(account) = self.usable_account(id) else {
+                    return self.update_rules(rules::Message::Found(
+                        id,
+                        Err(mailbox::remote::Error::MessageUnavailable),
+                    ));
+                };
+                Task::perform(
+                    mailbox::remote::find_matches(account, saved),
+                    move |result| Message::Rules(rules::Message::Found(id, result)).into(),
+                )
+            }
+            Effect::Apply(id, matches) => {
+                let Some(account) = self.usable_account(id) else {
+                    return self.update_rules(rules::Message::Ran(Err(
+                        mailbox::remote::Error::MessageUnavailable,
+                    )));
+                };
+                Task::perform(mailbox::remote::apply_matches(account, matches), |result| {
+                    Message::Rules(rules::Message::Ran(result)).into()
+                })
+            }
+            Effect::NoMatches => self.mail_action_error(fl!("rules-run-none")),
+            Effect::Finished(left) => {
+                let toast = if left > 0 {
+                    self.mail_action_error(fl!("rules-run-left", count = left))
+                } else {
+                    Task::none()
+                };
+                let refresh = self
+                    .mailbox
+                    .refresh_after_change(&self.accounts)
+                    .map(|message| Message::List(message).into());
+                Task::batch([toast, refresh, self.refresh_unread()])
+            }
+            Effect::Failed(error) => self.mail_action_error(error.text()),
+        }
+    }
+
     /// The extra From addresses of one account.
     fn send_as_section(&self, id: uuid::Uuid) -> Element<'_, Message> {
         let (text, invalid) = match self.send_as_inputs.get(&id) {
@@ -1183,6 +1319,7 @@ impl AppModel {
 
     fn apply_config(&mut self, config: Config) {
         self.composer.set_send_as(config.send_as.clone());
+        self.mailbox.set_rules(config.rules.clone());
         if self.config.load_remote_images != config.load_remote_images {
             self.reader.set_remote_images(config.load_remote_images);
         }
@@ -1193,7 +1330,10 @@ impl AppModel {
         use mailbox::{ComposeAction, RowAction};
         use shortcuts::Action;
 
-        if self.permanent_delete.is_some() || self.folder_delete.is_some() {
+        if self.permanent_delete.is_some()
+            || self.folder_delete.is_some()
+            || self.rules.has_dialog()
+        {
             return Task::none();
         }
         let message = match action {
@@ -1216,6 +1356,7 @@ impl AppModel {
             Action::DiscardDraft => Message::Composer(composer::Message::ConfirmDiscard(true)),
             Action::CloseDialog => return self.on_escape(),
             Action::TestAccount => return Task::none(),
+            Action::SaveAccount if self.is_editing_rule() => Message::Rules(rules::Message::Save),
             Action::SaveAccount if self.accounts.is_editing() => {
                 Message::Accounts(accounts::Message::SubmitCustomImapSmtp)
             }
@@ -1434,6 +1575,11 @@ impl AppModel {
                 }
             }
             mailbox::Message::Loaded(request, contents) => {
+                let counts = if contents.sorted > 0 {
+                    self.refresh_unread()
+                } else {
+                    Task::none()
+                };
                 if self.mailbox.is_current_request(request)
                     && self.mailbox.folder() == mailbox::Folder::Inbox
                 {
@@ -1452,10 +1598,11 @@ impl AppModel {
                     );
                     if selection_removed && selection.is_none() {
                         self.reader.set_open(false);
-                        return self.load_body();
+                        return Task::batch([counts, self.load_body()]);
                     }
-                    return self.select(selection);
+                    return Task::batch([counts, self.select(selection)]);
                 }
+                return counts;
             }
         }
         Task::none()
@@ -1480,6 +1627,13 @@ impl AppModel {
                 Task::none()
             }
             RowAction::CopySender => cosmic::iced::clipboard::write(mail.address.clone()),
+            RowAction::CreateRule => {
+                self.rules
+                    .open_for_sender(id.account, &mail.sender, &mail.address);
+                self.context_page = ContextPage::Rules;
+                self.set_show_context(true);
+                Task::none()
+            }
             RowAction::ComposeToSender => {
                 self.row_compose_request = None;
                 self.composer
@@ -1651,9 +1805,10 @@ impl AppModel {
         self.checking_inbox = true;
         Task::batch([
             refresh,
-            Task::perform(mailbox::remote::poll_inbox(others), |success| {
-                Message::InboxChecked(success).into()
-            }),
+            Task::perform(
+                mailbox::remote::poll_inbox(others, self.mailbox.rules()),
+                |check| Message::InboxChecked(check).into(),
+            ),
         ])
     }
 

@@ -3,7 +3,7 @@
 //! The sidebar: each account's address with an options menu, then that
 //! account's standard and custom folders.
 
-use super::{ContextPage, MenuAction, Message};
+use super::{MenuAction, Message};
 use crate::features::mailbox::{self, Mailbox, Place, Removal, SidebarRow};
 use crate::fl;
 use cosmic::cosmic_theme::palette::WithAlpha;
@@ -139,8 +139,7 @@ fn folder_menu<'a>(
         .into()
 }
 
-/// The "⋯" button at the end of an account's row and its menu. The menu is a
-/// placeholder for account-specific actions such as email rules.
+/// The "⋯" button at the end of an account's row and its menu.
 fn account_menu(account: uuid::Uuid, window_id: Option<window::Id>) -> Element<'static, Message> {
     menu::bar(vec![menu::Tree::with_children(
         Element::from(widget::tooltip(
@@ -153,11 +152,7 @@ fn account_menu(account: uuid::Uuid, window_id: Option<window::Id>) -> Element<'
         menu::items(
             &HashMap::new(),
             vec![
-                menu::Item::ButtonDisabled(
-                    fl!("account-menu-rules"),
-                    None,
-                    MenuAction::Open(ContextPage::Accounts),
-                ),
+                menu::Item::Button(fl!("account-menu-rules"), None, MenuAction::Rules(account)),
                 menu::Item::Divider,
                 menu::Item::Button(
                     fl!("account-menu-settings"),

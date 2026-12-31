@@ -8,6 +8,7 @@ mod model;
 mod notifications;
 pub mod remote;
 mod selection;
+mod sorting;
 mod threads;
 
 pub use actions::Change;
@@ -15,6 +16,7 @@ pub use list::{ComposeAction, RowAction};
 pub use model::{Contact, CustomFolder, Folder, Mail, MailId, Removal, dedupe_by_message_id};
 pub(crate) use remote::custom_folders;
 pub use selection::{DRAG_MIME, DragMessages, Extend};
+pub use sorting::{Matches, destination_missing};
 
 use cosmic::iced::{
     futures::{StreamExt, stream},
@@ -24,6 +26,7 @@ use cosmic::widget::{self, nav_bar};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    sync::Arc,
 };
 use threads::{Filter, ThreadRow, Threads};
 
@@ -93,6 +96,8 @@ pub struct Mailbox {
     rows: Vec<Row>,
     accounts: Vec<(uuid::Uuid, String)>,
     custom_folders: Vec<CustomFolder>,
+    /// The rules that sort new Inbox mail as it is synced.
+    rules: Arc<crate::features::rules::RuleSet>,
     place: Option<Place>,
     sort_order: SortOrder,
     selected: Option<usize>,
@@ -182,6 +187,7 @@ impl Mailbox {
             rows: Vec::new(),
             accounts: Vec::new(),
             custom_folders: Vec::new(),
+            rules: Arc::default(),
             place: None,
             sort_order: SortOrder::default(),
             selected: None,
@@ -246,7 +252,8 @@ impl Mailbox {
         self.start_sync(accounts, true, true)
     }
 
-    fn refresh_after_change(
+    /// Syncs again after the server changed, even if a sync is running.
+    pub fn refresh_after_change(
         &mut self,
         accounts: &crate::features::accounts::Accounts,
     ) -> cosmic::Task<Message> {
@@ -341,7 +348,14 @@ impl Mailbox {
         };
         let sync = cosmic::Task::batch([
             cosmic::Task::perform(
-                remote::load(saved, self.folder(), send, prefetch, true),
+                remote::load(
+                    saved,
+                    self.folder(),
+                    send,
+                    prefetch,
+                    true,
+                    Arc::clone(&self.rules),
+                ),
                 move |contents| Message::Loaded(request, contents),
             ),
             cosmic::Task::run(progress, move |event| Message::Download(request, event)),
@@ -530,6 +544,23 @@ impl Mailbox {
     pub fn set_custom_folders(&mut self, folders: Vec<CustomFolder>) -> bool {
         self.custom_folders = folders;
         self.rebuild()
+    }
+
+    /// The custom folders listed under `account`.
+    pub fn account_folders(&self, account: uuid::Uuid) -> impl Iterator<Item = &CustomFolder> {
+        self.custom_folders
+            .iter()
+            .filter(move |folder| folder.account == account)
+    }
+
+    pub fn set_rules(&mut self, rules: crate::features::rules::RuleSet) {
+        if *self.rules != rules {
+            self.rules = Arc::new(rules);
+        }
+    }
+
+    pub fn rules(&self) -> Arc<crate::features::rules::RuleSet> {
+        Arc::clone(&self.rules)
     }
 
     /// The folders of `account` whose unread count the sidebar shows.

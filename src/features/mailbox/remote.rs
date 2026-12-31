@@ -3,9 +3,13 @@
 use super::{
     Change, Contact, CustomFolder, Folder, Mail, MailId, Removal,
     cache::{self, Cache, Snapshot},
+    sorting::{self, Failure, Matches, SortRecord, Sorted},
 };
 use crate::{
-    features::accounts::{self, Account},
+    features::{
+        accounts::{self, Account},
+        rules::{Destination, Rule, RuleSet, engine::Outcome},
+    },
     fl,
 };
 use cosmic::iced::futures::{StreamExt, stream};
@@ -20,7 +24,7 @@ const METADATA_BATCH_SIZE: usize = 500;
 const FIRST_HEADER_BATCH_SIZE: usize = 50;
 const HEADER_BATCH_SIZE: usize = 250;
 const HEADER_UPDATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
-const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
+pub(super) const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
 const SMALL_BODY_BYTES: usize = 256 * 1024;
 static SYNC_SLOTS: Semaphore = Semaphore::const_new(4);
 
@@ -61,6 +65,8 @@ impl Error {
 pub struct FolderContents {
     pub messages: Vec<Mail>,
     pub failures: Vec<(String, Error)>,
+    /// How many messages rules changed while this was loaded.
+    pub sorted: usize,
 }
 
 pub(super) async fn cached(accounts: Vec<Account>, folder: Folder) -> Option<FolderContents> {
@@ -85,6 +91,7 @@ pub(super) async fn cached(accounts: Vec<Account>, folder: Folder) -> Option<Fol
 
 impl FolderContents {
     fn add(&mut self, email: &str, snapshot: Snapshot) {
+        self.sorted += snapshot.sorted;
         self.messages
             .extend(snapshot.messages.into_iter().map(|mut mail| {
                 if mail.account_email != email {
@@ -131,13 +138,23 @@ pub(super) async fn load(
     downloads: mpsc::UnboundedSender<DownloadEvent>,
     prefetch: bool,
     stream_headers: bool,
+    rules: Arc<RuleSet>,
 ) -> FolderContents {
     let accounts = accounts.into_iter().filter(|a| folder.includes(a.id));
     let mut results = stream::iter(accounts.map(|account| {
         let downloads = downloads.clone();
+        let rules = rules.get(&account.id).cloned().unwrap_or_default();
         async move {
             let email = account.email.clone();
-            match sync(account.clone(), folder, downloads, prefetch, stream_headers).await {
+            let synced = sync(
+                account.clone(),
+                folder,
+                downloads,
+                prefetch,
+                stream_headers,
+                rules,
+            );
+            match synced.await {
                 Ok(snapshot) => (email, Some(snapshot), None),
                 Err(error) => {
                     let snapshot = tokio::task::spawn_blocking(move || {
@@ -165,12 +182,47 @@ pub(super) async fn load(
     contents
 }
 
-pub(crate) async fn poll_inbox(accounts: Vec<Account>) -> bool {
+/// The result of a background Inbox check.
+#[derive(Clone, Copy, Debug)]
+pub struct InboxCheck {
+    pub succeeded: bool,
+    /// Rules moved or changed some mail.
+    pub sorted: bool,
+}
+
+pub(crate) async fn poll_inbox(accounts: Vec<Account>, rules: Arc<RuleSet>) -> InboxCheck {
     let (downloads, _progress) = mpsc::unbounded_channel();
-    load(accounts, Folder::Inbox, downloads, false, false)
-        .await
-        .failures
-        .is_empty()
+    let contents = load(accounts, Folder::Inbox, downloads, false, false, rules).await;
+    InboxCheck {
+        succeeded: contents.failures.is_empty(),
+        sorted: contents.sorted > 0,
+    }
+}
+
+/// Which headers a sync shows in the list as they arrive.
+pub(super) enum Stream<'a> {
+    Off,
+    All,
+    /// All but new mail, which rules may take out of the Inbox.
+    ExceptNew(&'a SortRecord),
+}
+
+impl<'a> Stream<'a> {
+    pub fn new(enabled: bool, rules: &[Rule], record: Option<&'a SortRecord>) -> Self {
+        match record {
+            _ if !enabled => Self::Off,
+            Some(record) if rules.iter().any(Rule::is_active) => Self::ExceptNew(record),
+            _ => Self::All,
+        }
+    }
+
+    pub fn shows(&self, mail: &Mail) -> bool {
+        match self {
+            Self::Off => false,
+            Self::All => true,
+            Self::ExceptNew(record) => !record.is_new(mail),
+        }
+    }
 }
 
 async fn sync(
@@ -179,6 +231,7 @@ async fn sync(
     downloads: mpsc::UnboundedSender<DownloadEvent>,
     prefetch: bool,
     stream_headers: bool,
+    rules: Vec<Rule>,
 ) -> Result<Snapshot, Error> {
     if folder == Folder::Starred {
         return sync_starred(account).await;
@@ -188,7 +241,7 @@ async fn sync(
             .acquire()
             .await
             .expect("mail sync semaphore stays open");
-        return super::graph::sync(account, folder, downloads, stream_headers).await;
+        return super::graph::sync(account, folder, downloads, stream_headers, rules).await;
     }
     let (send, receive) = oneshot::channel();
     let mut worker = tokio::spawn(async move {
@@ -207,22 +260,31 @@ async fn sync(
                 .and_then(|cache| cache.sync_lock(folder).ok());
             let cache = cache.filter(|_| lock.is_some());
             let previous = cache.as_ref().and_then(|cache| cache.snapshot(folder));
-            let (snapshot, sizes) = sync_headers(
+            let record = cache
+                .as_ref()
+                .filter(|_| folder == Folder::Inbox)
+                .and_then(Cache::sort_record);
+            let (mut snapshot, sizes) = sync_headers(
                 session,
                 &account,
                 folder,
                 previous,
                 cache.as_ref(),
                 &downloads,
-                stream_headers,
+                &Stream::new(stream_headers, &rules, record.as_ref()),
             )?;
             if downloads.is_closed() {
                 return Ok(());
             }
             if let Some(cache) = &cache {
+                let mut sorted = Sorted::default();
+                if folder == Folder::Inbox {
+                    let mut server = ImapServer::new(session, cache, &sizes);
+                    sorted = sort_inbox(&mut server, &rules, record, cache, &mut snapshot);
+                }
                 let _ = cache.save_snapshot(folder, &snapshot);
                 if folder == Folder::Inbox
-                    && let Ok(count) = cache.new_inbox_messages(&snapshot)
+                    && let Ok(count) = new_mail_count(cache, &snapshot, sorted.announce)
                     && count > 0
                 {
                     tokio::spawn(super::notifications::new_mail(account.id, count));
@@ -270,6 +332,215 @@ async fn sync(
     }
 }
 
+/// Runs the account's rules on the Inbox's new mail and records that they
+/// have. The first time there is nothing to sort, only a record to start.
+pub(super) fn sort_inbox(
+    server: &mut impl sorting::Server,
+    rules: &[Rule],
+    record: Option<SortRecord>,
+    cache: &Cache,
+    snapshot: &mut Snapshot,
+) -> Sorted {
+    let before = record.clone();
+    let mut record = record.unwrap_or_else(|| {
+        SortRecord::starting(&snapshot.messages, chrono::Utc::now().timestamp())
+    });
+    let sorted = sorting::sort_new(server, rules, &mut record, &mut snapshot.messages);
+    snapshot.sorted = sorted.changed;
+    if before.as_ref() != Some(&record)
+        && let Err(error) = cache.save_sort_record(&record)
+    {
+        eprintln!("mail: could not record sorted mail: {error}");
+    }
+    sorted
+}
+
+/// How many new messages to announce: the unread ones still in the Inbox,
+/// and those rules moved somewhere other than Spam or Trash.
+fn new_mail_count(
+    cache: &Cache,
+    snapshot: &Snapshot,
+    announce: Vec<Mail>,
+) -> std::io::Result<usize> {
+    if announce.is_empty() {
+        return cache.new_inbox_messages(snapshot);
+    }
+    let mut messages = snapshot.messages.clone();
+    messages.extend(announce);
+    cache.new_inbox_messages(&Snapshot {
+        messages,
+        uid_validity: snapshot.uid_validity,
+        sorted: 0,
+    })
+}
+
+/// Reads and changes Inbox messages for the rules over an IMAP session.
+struct ImapServer<'a, T: std::io::Read + std::io::Write> {
+    session: &'a mut imap::Session<T>,
+    cache: &'a Cache,
+    sizes: &'a HashMap<u32, Option<u32>>,
+    /// The server's folders, listed when a rule first moves something.
+    names: Option<imap::types::ZeroCopy<Vec<Name>>>,
+    /// The Inbox is open for changes. Syncing opens it read-only.
+    writable: bool,
+}
+
+impl<'a, T: std::io::Read + std::io::Write> ImapServer<'a, T> {
+    fn new(
+        session: &'a mut imap::Session<T>,
+        cache: &'a Cache,
+        sizes: &'a HashMap<u32, Option<u32>>,
+    ) -> Self {
+        Self {
+            session,
+            cache,
+            sizes,
+            names: None,
+            writable: false,
+        }
+    }
+}
+
+/// Whether the server turned a command down or can't be reached.
+fn imap_failure(error: imap::error::Error) -> Failure {
+    use imap::error::Error;
+
+    let failure = match error {
+        Error::No(_) | Error::Bad(_) | Error::Validate(_) => Failure::Refused,
+        _ => Failure::Disconnected,
+    };
+    accounts::logged(failure, "IMAP rules")(error)
+}
+
+impl<T: std::io::Read + std::io::Write> sorting::Server for ImapServer<'_, T> {
+    fn read(&mut self, mail: &Mail) -> Result<Option<Arc<[u8]>>, Failure> {
+        let path = self.cache.body_path(&mail.id);
+        if let Ok(bytes) = std::fs::read(&path) {
+            return Ok(Some(bytes.into()));
+        }
+        let size = self.sizes.get(&mail.id.uid).copied().flatten();
+        if size.is_some_and(|size| size as usize > MAX_BODY_BYTES) {
+            return Ok(None);
+        }
+        let fetched = self
+            .session
+            .uid_fetch(
+                mail.id.uid.to_string(),
+                format!("(UID BODY.PEEK[]<0.{}>)", MAX_BODY_BYTES + 1),
+            )
+            .map_err(imap_failure)?;
+        let body = fetched
+            .iter()
+            .find(|message| message.uid == Some(mail.id.uid))
+            .and_then(|message| message.body())
+            .ok_or(Failure::Refused)?;
+        if body.len() > MAX_BODY_BYTES {
+            return Ok(None);
+        }
+        let _ = cache::save_body(&path, body);
+        Ok(Some(Arc::from(body)))
+    }
+
+    fn apply(&mut self, mail: &Mail, outcome: &Outcome) -> Result<(), Failure> {
+        if !self.writable {
+            let mailbox = self.session.select(&mail.id.folder).map_err(imap_failure)?;
+            if mailbox.uid_validity != Some(mail.id.uid_validity) {
+                return Err(Failure::Disconnected);
+            }
+            self.writable = true;
+        }
+        let uid = mail.id.uid.to_string();
+        if outcome.mark_read {
+            store_flag(self.session, &uid, "\\Seen", true).map_err(imap_failure)?;
+        }
+        if outcome.star {
+            store_flag(self.session, &uid, "\\Flagged", true).map_err(imap_failure)?;
+        }
+        let Some(destination) = &outcome.destination else {
+            return Ok(());
+        };
+        if self.names.is_none() {
+            let names = self
+                .session
+                .list(Some(""), Some("*"))
+                .map_err(imap_failure)?;
+            self.names = Some(names);
+        }
+        let names = self.names.as_ref().expect("the folders were just listed");
+        let path = match destination {
+            Destination::Archive => folder_name(names.iter(), Folder::Archive),
+            Destination::Junk => folder_name(names.iter(), Folder::Junk),
+            Destination::Trash => folder_name(names.iter(), Folder::Trash),
+            Destination::Folder { path, .. } => listed_folder(names.iter(), path),
+        }
+        .filter(|path| *path != mail.id.folder)
+        .ok_or(Failure::MissingDestination)?;
+        self.session.uid_mv(&uid, path).map_err(imap_failure)
+    }
+}
+
+/// Finds what an account's rules would do to the mail in its Inbox.
+pub(crate) async fn find_matches(account: Account, rules: Vec<Rule>) -> Result<Matches, Error> {
+    if account.microsoft_graph {
+        return super::graph::find_matches(account, rules).await;
+    }
+    accounts::with_imap_session(account.clone(), move |session| {
+        let cache = Cache::for_account(&account).ok_or(Error::Fetch)?;
+        let _lock = cache.sync_lock(Folder::Inbox).map_err(|_| Error::Fetch)?;
+        let (downloads, _progress) = mpsc::unbounded_channel();
+        let (snapshot, sizes) = sync_headers(
+            session,
+            &account,
+            Folder::Inbox,
+            cache.snapshot(Folder::Inbox),
+            None,
+            &downloads,
+            &Stream::Off,
+        )?;
+        let mut server = ImapServer::new(session, &cache, &sizes);
+        sorting::find(&mut server, &rules, snapshot.messages)
+            .map(Matches)
+            .map_err(|_| Error::Fetch)
+    })
+    .await
+}
+
+/// Makes the changes [`find_matches`] found. Returns how many messages
+/// were left as they were because something went wrong.
+pub(crate) async fn apply_matches(account: Account, matches: Matches) -> Result<usize, Error> {
+    if account.microsoft_graph {
+        return super::graph::apply_matches(account, matches).await;
+    }
+    accounts::with_imap_session(account.clone(), move |session| {
+        let cache = Cache::for_account(&account).ok_or(Error::Fetch)?;
+        let _lock = cache.sync_lock(Folder::Inbox).map_err(|_| Error::Fetch)?;
+        let sizes = HashMap::new();
+        let mut server = ImapServer::new(session, &cache, &sizes);
+        Ok(carry_out_matches(&mut server, matches, &cache))
+    })
+    .await
+}
+
+/// Carries out the matches and updates the cached Inbox to agree.
+pub(super) fn carry_out_matches(
+    server: &mut impl sorting::Server,
+    matches: Matches,
+    cache: &Cache,
+) -> usize {
+    let total = matches.len();
+    let mut snapshot = cache.snapshot(Folder::Inbox).unwrap_or_default();
+    // Without a record, start one from the mail that's there now.
+    let mut record = cache.sort_record().unwrap_or_else(|| {
+        SortRecord::starting(&snapshot.messages, chrono::Utc::now().timestamp())
+    });
+    let sorted = sorting::carry_out(server, matches.0, &mut record, &mut snapshot.messages);
+    if let Err(error) = cache.save_sort_record(&record) {
+        eprintln!("mail: could not record sorted mail: {error}");
+    }
+    let _ = cache.save_snapshot(Folder::Inbox, &snapshot);
+    total - sorted.changed
+}
+
 /// Finds the account's starred messages on the server and caches them, so
 /// the Starred view opens straight away next time.
 async fn sync_starred(account: Account) -> Result<Snapshot, Error> {
@@ -289,7 +560,7 @@ async fn sync_starred(account: Account) -> Result<Snapshot, Error> {
     super::dedupe_by_message_id(&mut messages);
     let snapshot = Snapshot {
         messages,
-        uid_validity: None,
+        ..Snapshot::default()
     };
     let Some(cache) = cache else {
         return Ok(snapshot);
@@ -377,7 +648,7 @@ fn sync_headers(
     previous: Option<Snapshot>,
     cache: Option<&Cache>,
     downloads: &mpsc::UnboundedSender<DownloadEvent>,
-    stream_headers: bool,
+    stream: &Stream<'_>,
 ) -> Result<(Snapshot, HashMap<u32, Option<u32>>), Error> {
     let path = match folder {
         Folder::Inbox => "INBOX".to_owned(),
@@ -471,7 +742,7 @@ fn sync_headers(
                 continue;
             }
             let mail = header_mail(&parser, item, bytes, uid, account, &path, uid_validity);
-            if stream_headers {
+            if stream.shows(&mail) {
                 pending.push(mail.clone());
             }
             sizes.insert(uid, item.size);
@@ -543,6 +814,7 @@ fn sync_headers(
         Snapshot {
             messages,
             uid_validity: Some(uid_validity),
+            sorted: 0,
         },
         sizes,
     ))
@@ -624,6 +896,7 @@ fn save_header_checkpoint(
             &Snapshot {
                 messages,
                 uid_validity: Some(uid_validity),
+                sorted: 0,
             },
         );
     }
@@ -997,18 +1270,33 @@ fn decode_folder_name(name: &str) -> String {
 /// [`folder_name`], or a custom folder by its path if the server still
 /// lists it.
 fn move_destination<'a>(
-    mut names: impl Iterator<Item = &'a Name> + Clone,
+    names: impl Iterator<Item = &'a Name> + Clone,
     folder: Folder,
 ) -> Option<&'a str> {
     match folder {
-        Folder::Custom(id) => {
-            let path = id.get().path.clone();
-            names
-                .find(|name| selectable(name) && name.name() == path)
-                .map(Name::name)
-        }
+        Folder::Custom(id) => listed_folder(names, &id.get().path),
         _ => folder_name(names, folder),
     }
+}
+
+/// The folder at `path`, if the server lists it and it can hold messages.
+fn listed_folder<'a>(mut names: impl Iterator<Item = &'a Name>, path: &str) -> Option<&'a str> {
+    names
+        .find(|name| selectable(name) && name.name() == path)
+        .map(Name::name)
+}
+
+/// Sets or clears a message's flag, such as `\Seen`.
+fn store_flag(
+    session: &mut imap::Session<impl std::io::Read + std::io::Write>,
+    uid: &str,
+    flag: &str,
+    on: bool,
+) -> imap::error::Result<()> {
+    let sign = if on { '+' } else { '-' };
+    session
+        .uid_store(uid, format!("{sign}FLAGS.SILENT ({flag})"))
+        .map(|_| ())
 }
 
 fn folder_name<'a>(
@@ -1128,23 +1416,11 @@ pub(super) async fn change(
                 }
             }
             Change::Seen(seen) => {
-                let command = if seen {
-                    "+FLAGS.SILENT (\\Seen)"
-                } else {
-                    "-FLAGS.SILENT (\\Seen)"
-                };
-                session
-                    .uid_store(uid, command)
+                store_flag(session, &uid, "\\Seen", seen)
                     .map_err(accounts::logged(Error::ChangeFailed, "IMAP"))?;
             }
             Change::Flagged(flagged) => {
-                let command = if flagged {
-                    "+FLAGS.SILENT (\\Flagged)"
-                } else {
-                    "-FLAGS.SILENT (\\Flagged)"
-                };
-                session
-                    .uid_store(uid, command)
+                store_flag(session, &uid, "\\Flagged", flagged)
                     .map_err(accounts::logged(Error::ChangeFailed, "IMAP"))?;
             }
         }
@@ -1304,7 +1580,7 @@ mod header_tests {
             None,
             None,
             &events,
-            true,
+            &Stream::All,
         )
         .unwrap();
         assert_eq!(snapshot.messages.len(), 52);
@@ -1491,5 +1767,255 @@ mod folder_tests {
         assert_eq!(a, folder("Interned/A").intern());
         assert_ne!(a, folder("Interned/B").intern());
         assert_eq!(a.get().path, "Interned/A");
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+    use crate::features::rules::{Condition, Field, Operator};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    const HEADERS: &str = "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER])";
+
+    /// An IMAP session with a server that expects exactly these commands
+    /// and gives these answers, each followed by the given status.
+    fn session(
+        script: Vec<(String, String, &'static str)>,
+    ) -> (imap::Session<TcpStream>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut socket = BufReader::new(socket);
+            write!(socket.get_mut(), "* OK ready\r\n").unwrap();
+            let login = ("LOGIN \"test\" \"fixture\"".to_owned(), String::new(), "OK");
+            for (expected, answer, status) in std::iter::once(login).chain(script) {
+                let mut line = String::new();
+                socket.read_line(&mut line).unwrap();
+                let (tag, request) = line.trim_end().split_once(' ').unwrap();
+                assert_eq!(request, expected);
+                write!(socket.get_mut(), "{answer}{tag} {status} done\r\n").unwrap();
+            }
+        });
+        let socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut client = imap::Client::new(socket);
+        client.read_greeting().unwrap();
+        (client.login("test", "fixture").unwrap(), server)
+    }
+
+    fn step(command: &str, answer: &str) -> (String, String, &'static str) {
+        (command.into(), answer.into(), "OK")
+    }
+
+    fn header(uid: u32, sender: &str) -> String {
+        let bytes =
+            format!("From: {sender}\r\nSubject: Hello\r\nMessage-ID: <{uid}@example.org>\r\n\r\n");
+        format!(
+            "* {uid} FETCH (UID {uid} FLAGS () RFC822.SIZE 123 INTERNALDATE \"24-Nov-2026 12:00:0{uid} +0000\" BODY[HEADER] {{{}}}\r\n{bytes})\r\n",
+            bytes.len()
+        )
+    }
+
+    fn account() -> Account {
+        Account {
+            id: uuid::Uuid::new_v4(),
+            email: "inbox@example.org".into(),
+            username: "test".into(),
+            imap_host: "localhost".into(),
+            imap_port: 993,
+            online: false,
+            microsoft_graph: false,
+        }
+    }
+
+    fn rule(sender: &str, destination: Destination) -> Rule {
+        Rule {
+            conditions: vec![Condition::text(Field::From, Operator::Is, sender)],
+            destination: Some(destination),
+            ..Rule::new()
+        }
+    }
+
+    fn receipts() -> Destination {
+        Destination::Folder {
+            path: "Receipts".into(),
+            label: "Receipts".into(),
+        }
+    }
+
+    /// Syncs the Inbox as `sync` does, returning what the list was shown
+    /// while headers arrived, the final contents and what was sorted.
+    fn sync_inbox(
+        session: &mut imap::Session<TcpStream>,
+        cache: &Cache,
+        rules: &[Rule],
+    ) -> (Vec<u32>, Snapshot, Sorted) {
+        let (events, mut received) = mpsc::unbounded_channel();
+        let record = cache.sort_record();
+        let (mut snapshot, sizes) = sync_headers(
+            session,
+            &account(),
+            Folder::Inbox,
+            None,
+            None,
+            &events,
+            &Stream::new(true, rules, record.as_ref()),
+        )
+        .unwrap();
+        let mut server = ImapServer::new(session, cache, &sizes);
+        let sorted = sort_inbox(&mut server, rules, record, cache, &mut snapshot);
+        let shown = std::iter::from_fn(|| received.try_recv().ok())
+            .filter_map(|event| match event {
+                DownloadEvent::HeadersReady(batch) => Some(batch),
+                _ => None,
+            })
+            .flatten()
+            .map(|mail| mail.id.uid)
+            .collect();
+        (shown, snapshot, sorted)
+    }
+
+    fn sync_steps(uids: &str, answer: &str) -> Vec<(String, String, &'static str)> {
+        let count = uids.split(' ').count();
+        let set = uid_set(uids.split(' ').rev().map(|uid| uid.parse().unwrap()));
+        vec![
+            step(
+                "EXAMINE \"INBOX\"",
+                &format!("* {count} EXISTS\r\n* OK [UIDVALIDITY 1] ready\r\n"),
+            ),
+            step("UID SEARCH ALL", &format!("* SEARCH {uids}\r\n")),
+            step(&format!("UID FETCH {set} {HEADERS}"), answer),
+        ]
+    }
+
+    fn uids(snapshot: &Snapshot) -> Vec<u32> {
+        snapshot.messages.iter().map(|mail| mail.id.uid).collect()
+    }
+
+    const SELECT: &str = "* 3 EXISTS\r\n* OK [UIDVALIDITY 1] ready\r\n";
+    const FOLDERS: &str =
+        "* LIST () \"/\" INBOX\r\n* LIST () \"/\" Receipts\r\n* LIST (\\Trash) \"/\" Bin\r\n";
+
+    #[test]
+    fn rules_move_new_mail_before_it_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::at(dir.path());
+        let rules = [rule("shop@example.org", receipts())];
+        let (first, second) = (header(1, "shop@example.org"), header(2, "shop@example.org"));
+        let third = header(3, "maya@example.org");
+        let mut script = sync_steps("1", &first);
+        script.extend(sync_steps("1 2 3", &format!("{first}{second}{third}")));
+        script.extend([
+            step("SELECT \"INBOX\"", SELECT),
+            step("LIST \"\" *", FOLDERS),
+            step("UID MOVE 2 \"Receipts\"", "* 2 EXPUNGE\r\n"),
+        ]);
+        let (mut session, server) = session(script);
+
+        // The first sync only starts the record: mail already there stays.
+        let (shown, snapshot, sorted) = sync_inbox(&mut session, &cache, &rules);
+        assert_eq!(
+            (shown, uids(&snapshot), sorted.changed),
+            (vec![1], vec![1], 0)
+        );
+
+        let (shown, snapshot, sorted) = sync_inbox(&mut session, &cache, &rules);
+        assert_eq!(shown, [1], "new mail waits for the rules");
+        assert_eq!(uids(&snapshot), [1, 3]);
+        assert_eq!((sorted.changed, snapshot.sorted), (1, 1));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn failed_rule_actions_leave_mail_in_the_inbox_and_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::at(dir.path());
+        cache
+            .save_sort_record(&SortRecord::starting(&[], 0))
+            .unwrap();
+        let rules = [
+            rule("shop@example.org", receipts()),
+            rule("gone@example.org", Destination::Archive),
+        ];
+        let both = header(1, "shop@example.org") + &header(2, "gone@example.org");
+        let mut script = sync_steps("1 2", &both);
+        script.extend([
+            step("SELECT \"INBOX\"", SELECT),
+            step("LIST \"\" *", FOLDERS),
+            ("UID MOVE 1 \"Receipts\"".into(), String::new(), "NO"),
+        ]);
+        // The refused move is tried again. The one to a folder that doesn't
+        // exist isn't.
+        script.extend(sync_steps("1 2", &both));
+        script.extend([
+            step("SELECT \"INBOX\"", SELECT),
+            step("LIST \"\" *", FOLDERS),
+            step("UID MOVE 1 \"Receipts\"", "* 1 EXPUNGE\r\n"),
+        ]);
+        let (mut session, server) = session(script);
+
+        let (_, snapshot, sorted) = sync_inbox(&mut session, &cache, &rules);
+        assert_eq!((uids(&snapshot), sorted.changed), (vec![1, 2], 0));
+        let (_, snapshot, sorted) = sync_inbox(&mut session, &cache, &rules);
+        assert_eq!((uids(&snapshot), sorted.changed), (vec![2], 1));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sorted_mail_notifies_unless_deleted_spam_or_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::at(dir.path());
+        cache
+            .save_sort_record(&SortRecord::starting(&[], 0))
+            .unwrap();
+        // The Inbox has been checked before, up to a message now gone.
+        let seen = Snapshot {
+            uid_validity: Some(1),
+            ..Snapshot::default()
+        };
+        cache.new_inbox_messages(&seen).unwrap();
+        let rules = [
+            rule("shop@example.org", receipts()),
+            rule("noise@example.org", Destination::Trash),
+            Rule {
+                mark_read: true,
+                ..rule("list@example.org", receipts())
+            },
+        ];
+        let all = ["shop", "noise", "list", "maya"]
+            .iter()
+            .zip(1..)
+            .map(|(name, uid)| header(uid, &format!("{name}@example.org")))
+            .collect::<String>();
+        let mut script = sync_steps("1 2 3 4", &all);
+        script.extend([
+            step("SELECT \"INBOX\"", SELECT),
+            step("LIST \"\" *", FOLDERS),
+            step("UID MOVE 1 \"Receipts\"", ""),
+            step("UID MOVE 2 \"Bin\"", ""),
+            step("UID STORE 3 +FLAGS.SILENT (\\Seen)", ""),
+            step("UID MOVE 3 \"Receipts\"", ""),
+        ]);
+        let (mut session, server) = session(script);
+
+        let (_, snapshot, sorted) = sync_inbox(&mut session, &cache, &rules);
+        assert_eq!(uids(&snapshot), [4]);
+        // The one moved to Receipts unread, and the one left in the Inbox.
+        assert_eq!(
+            new_mail_count(&cache, &snapshot, sorted.announce).unwrap(),
+            2
+        );
+        server.join().unwrap();
     }
 }

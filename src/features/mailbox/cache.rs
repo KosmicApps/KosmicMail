@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::{Folder, Mail, MailId};
+use super::{Folder, Mail, MailId, sorting::SortRecord};
 use crate::features::accounts::Account;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +16,9 @@ pub(super) struct Snapshot {
     pub messages: Vec<Mail>,
     #[serde(default)]
     pub uid_validity: Option<u32>,
+    /// How many messages rules changed during the sync that made this.
+    #[serde(skip)]
+    pub sorted: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -27,6 +30,11 @@ struct InboxCursor {
 pub(super) struct Cache(PathBuf);
 
 impl Cache {
+    #[cfg(test)]
+    pub fn at(path: &Path) -> Self {
+        Self(path.to_owned())
+    }
+
     pub fn for_account(account: &Account) -> Option<Self> {
         let root = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
@@ -76,6 +84,23 @@ impl Cache {
         atomic_write(&self.snapshot_path(folder), |writer| {
             serde_json::to_writer(writer, snapshot).map_err(io::Error::other)
         })
+    }
+
+    /// The mail rules have dealt with. Without a record, or with one that
+    /// can't be read, sorting starts from the mail that comes next.
+    pub fn sort_record(&self) -> Option<SortRecord> {
+        let file = fs::File::open(self.sort_record_path()).ok()?;
+        serde_json::from_reader(BufReader::new(file)).ok()
+    }
+
+    pub fn save_sort_record(&self, record: &SortRecord) -> io::Result<()> {
+        atomic_write(&self.sort_record_path(), |writer| {
+            serde_json::to_writer(writer, record).map_err(io::Error::other)
+        })
+    }
+
+    fn sort_record_path(&self) -> PathBuf {
+        self.0.join("inbox-sorted.json")
     }
 
     pub fn new_inbox_messages(&self, snapshot: &Snapshot) -> io::Result<usize> {
@@ -173,6 +198,7 @@ mod tests {
     fn snapshot(uid_validity: u32, messages: &[(u32, bool)]) -> Snapshot {
         Snapshot {
             uid_validity: Some(uid_validity),
+            sorted: 0,
             messages: messages
                 .iter()
                 .map(|&(uid, unread)| Mail {
@@ -229,5 +255,58 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+    fn received(uid: u32, message_id: &str, timestamp: i64) -> Mail {
+        let mut mail = snapshot(1, &[(uid, true)]).messages.remove(0);
+        mail.timestamp = timestamp;
+        mail.thread = Some(crate::features::mailbox::threads::ThreadHeaders {
+            message_id: Some(message_id.into()),
+            references: Vec::new(),
+        });
+        mail
+    }
+
+    #[test]
+    fn messages_are_sorted_once_even_with_a_new_uid() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache(dir.path().to_owned());
+        let mut record = SortRecord::starting(&[received(1, "old", 100)], 500);
+        let mail = received(2, "new", 200);
+        assert!(record.is_new(&mail));
+        record.remember(&mail);
+        cache.save_sort_record(&record).unwrap();
+
+        let record = cache.sort_record().unwrap();
+        assert!(!record.is_new(&received(9, "new", 200)));
+        // Even if the server dates the message by when it was moved back.
+        assert!(!record.is_new(&received(9, "new", 900)));
+    }
+
+    #[test]
+    fn sorting_starts_from_now_when_there_is_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Cache(dir.path().to_owned()).sort_record().is_none());
+
+        let inbox = [received(1, "a", 100), received(2, "b", 300)];
+        let record = SortRecord::starting(&inbox, 500);
+        assert!(inbox.iter().all(|mail| !record.is_new(mail)));
+        // Old mail moved into the Inbox isn't new either.
+        assert!(!record.is_new(&received(3, "archived", 200)));
+        assert!(record.is_new(&received(4, "c", 301)));
+
+        let empty = SortRecord::starting(&[], 500);
+        assert!(!empty.is_new(&received(1, "archived", 499)));
+        assert!(empty.is_new(&received(1, "next", 500)));
+    }
+
+    #[test]
+    fn forgetting_old_mail_never_makes_it_new_again() {
+        let mut record = SortRecord::starting(&[], 0);
+        let mail = |n: u32| received(n, &n.to_string(), i64::from(n));
+        for n in 0..5100 {
+            record.remember(&mail(n));
+        }
+        assert!((0..5100).all(|n| !record.is_new(&mail(n))));
+        assert!(record.is_new(&mail(5100)));
     }
 }
