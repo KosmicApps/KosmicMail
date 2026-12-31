@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::fl;
+use crate::{features::rules::RuleSet, fl};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -22,6 +22,8 @@ pub struct Config {
     /// Extra From addresses per account, beyond the account's own address,
     /// such as iCloud aliases or custom-domain addresses.
     pub send_as: BTreeMap<Uuid, Vec<String>>,
+    /// Rules that sort each account's new mail.
+    pub rules: RuleSet,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

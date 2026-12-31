@@ -5,4 +5,5 @@ pub mod avatars;
 pub mod composer;
 pub mod mailbox;
 pub mod reader;
+pub mod rules;
 pub mod search;

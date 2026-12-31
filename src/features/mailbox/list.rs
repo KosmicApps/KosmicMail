@@ -25,6 +25,8 @@ pub enum RowAction {
     CopySender,
     ConfirmPermanentDelete,
     ComposeToSender,
+    /// Opens the rule editor with this message's sender filled in.
+    CreateRule,
     Change(Change),
 }
 
@@ -307,7 +309,7 @@ impl Mailbox {
         mail: &Mail,
         window_id: Option<window::Id>,
     ) -> Element<'a, Message> {
-        use RowAction::{Change, Compose, ComposeToSender, CopySender, Open};
+        use RowAction::{Change, Compose, ComposeToSender, CopySender, CreateRule, Open};
 
         let has_sender = !mail.address.is_empty();
         let item = |label: String, action: RowAction| {
@@ -326,6 +328,7 @@ impl Mailbox {
             items.extend([
                 item(fl!("copy-email-address"), CopySender),
                 item(fl!("compose-to-address"), ComposeToSender),
+                item(fl!("rule-from-message"), CreateRule),
             ]);
         }
         items.extend([

@@ -22,6 +22,7 @@ middle, no tracking and no analytics, and your passwords are stored encrypted on
 - **Google and Microsoft sign-in:** sign in through your browser, with no password stored for these accounts.
 - **Send-as addresses:** send from aliases and custom-domain addresses. Replies automatically use the address the mail was sent to.
 - **All your folders:** your own folders sync alongside Inbox, Drafts, Sent, Archive, Junk and Trash, nested as on the server.
+- **Rules:** sort new mail as it arrives, by sender, recipient, subject, text or attachments. Rules run on your computer while KosmicMail is running, including in the tray.
 - **Threads, search and keyboard shortcuts** for moving through mail quickly.
 - **Background checks:** new-mail notifications keep coming while the window is closed.
 - **Private by default:** remote images stay blocked until you allow them, and sender photos from Gravatar are off unless you turn them on.

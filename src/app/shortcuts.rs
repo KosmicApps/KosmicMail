@@ -147,6 +147,9 @@ impl Action {
             Self::Menu(MenuAction::Open(ContextPage::Settings)) => fl!("settings"),
             Self::Menu(MenuAction::Open(ContextPage::About)) => fl!("about"),
             Self::Menu(MenuAction::Open(ContextPage::Shortcuts)) => fl!("keyboard-shortcuts"),
+            Self::Menu(MenuAction::Rules(_) | MenuAction::Open(ContextPage::Rules)) => {
+                fl!("account-menu-rules")
+            }
             Self::Menu(MenuAction::AccountSettings(_)) => fl!("account-menu-settings"),
             Self::Menu(MenuAction::Quit) => fl!("mail-quit"),
             Self::NewMessage => fl!("new-message"),

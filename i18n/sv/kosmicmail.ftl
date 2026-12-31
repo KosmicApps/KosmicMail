@@ -243,7 +243,7 @@ mail-collapse-thread = Fäll in tråd
 mail-thread-count = { $count } meddelanden
 
 account-menu = Kontoalternativ
-account-menu-rules = Skapa e-postregel…
+account-menu-rules = Regler…
 account-menu-settings = Kontoinställningar
 account-disabled = Avstängt i KosmicMail
 account-enabled = Använd det här kontot i KosmicMail
@@ -251,3 +251,58 @@ account-connection = Anslutning
 account-reconnect-description = Logga in hos { $provider } igen, till exempel om e-posten slutar laddas.
 account-save-changes = Spara ändringar
 compose-account = Från konto
+
+rules = Regler
+rules-description = Regler sorterar ny e-post i inkorgen uppifrån och ned medan KosmicMail är igång. När en regel har flyttat ett meddelande hoppas reglerna under den över.
+rules-empty = Inga regler än.
+rules-run = Kör på inkorgen nu
+rules-running = Kontrollerar inkorgen…
+rules-run-title = Köra regler på inkorgen?
+rules-run-confirm = { $count ->
+    [one] Tillämpa regler på ett meddelande?
+   *[other] Tillämpa regler på { $count } meddelanden?
+}
+rules-run-apply = Tillämpa regler
+rules-run-none = Inga meddelanden i inkorgen matchar dina regler.
+rules-run-left = { $count ->
+    [one] Ett meddelande kunde inte sorteras.
+   *[other] { $count } meddelanden kunde inte sorteras.
+}
+rule-from-message = Skapa regel från det här meddelandet…
+rule-add = Lägg till regel
+rule-edit = Redigera regel
+rule-delete = Ta bort regel
+rule-delete-title = Ta bort regeln?
+rule-delete-confirm = Ta bort regeln ”{ $name }”? E-post som den redan har sorterat ligger kvar.
+rule-move-up = Flytta upp
+rule-move-down = Flytta ned
+rule-save = Spara regel
+rule-name = Namn
+rule-name-placeholder = Till exempel Kvitton
+rule-untitled = Namnlös regel
+rule-incomplete = Fyll i alla villkor och välj minst en åtgärd för att spara regeln.
+rule-folder-missing = Regelns mapp finns inte längre, så matchande e-post ligger kvar i inkorgen.
+rule-when = När ett meddelande kommer
+rule-match-all = Alla dessa stämmer
+rule-match-any = Något av dessa stämmer
+rule-add-condition = Lägg till villkor
+rule-remove-condition = Ta bort villkor
+rule-value-placeholder = Text att leta efter
+rule-field-recipients = Till eller Cc
+rule-field-body = Meddelandetext
+rule-contains = innehåller
+rule-does-not-contain = innehåller inte
+rule-is = är
+rule-starts-with = börjar med
+rule-ends-with = slutar med
+rule-attachments-some = har bilagor
+rule-attachments-none = har inga bilagor
+rule-then = Gör detta
+rule-move-to = Flytta till
+rule-move-nowhere = Flytta inte
+rule-move-trash = Papperskorgen (radera)
+rule-summary-and = och
+rule-summary-or = eller
+rule-summary-text = { $field } { $operator } ”{ $value }”
+rule-summary-attachments = Har bilagor
+rule-summary-no-attachments = Har inga bilagor

@@ -262,7 +262,7 @@ mail-collapse-thread = Collapse thread
 mail-thread-count = { $count } messages
 
 account-menu = Account options
-account-menu-rules = Create email rule…
+account-menu-rules = Rules…
 account-menu-settings = Account settings
 account-disabled = Turned off in KosmicMail
 account-enabled = Use this account in KosmicMail
@@ -270,3 +270,58 @@ account-connection = Connection
 account-reconnect-description = Sign in to { $provider } again, for example if mail stops loading.
 account-save-changes = Save changes
 compose-account = From account
+
+rules = Rules
+rules-description = Rules sort new Inbox mail from top to bottom while KosmicMail is running. Once a rule moves a message, the rules below it are skipped.
+rules-empty = No rules yet.
+rules-run = Run on Inbox now
+rules-running = Checking the Inbox…
+rules-run-title = Run rules on the Inbox?
+rules-run-confirm = { $count ->
+    [one] Apply rules to one message?
+   *[other] Apply rules to { $count } messages?
+}
+rules-run-apply = Apply rules
+rules-run-none = No messages in the Inbox match your rules.
+rules-run-left = { $count ->
+    [one] One message couldn't be sorted.
+   *[other] { $count } messages couldn't be sorted.
+}
+rule-from-message = Create rule from this message…
+rule-add = Add rule
+rule-edit = Edit rule
+rule-delete = Delete rule
+rule-delete-title = Delete rule?
+rule-delete-confirm = Delete the rule “{ $name }”? Mail it has already sorted stays where it is.
+rule-move-up = Move up
+rule-move-down = Move down
+rule-save = Save rule
+rule-name = Name
+rule-name-placeholder = For example, Receipts
+rule-untitled = Untitled rule
+rule-incomplete = Fill in every condition and choose at least one action to save the rule.
+rule-folder-missing = This rule's folder no longer exists, so matching mail stays in the Inbox.
+rule-when = When a message arrives
+rule-match-all = All of these are true
+rule-match-any = Any of these is true
+rule-add-condition = Add condition
+rule-remove-condition = Remove condition
+rule-value-placeholder = Text to look for
+rule-field-recipients = To or Cc
+rule-field-body = Message text
+rule-contains = contains
+rule-does-not-contain = doesn't contain
+rule-is = is
+rule-starts-with = starts with
+rule-ends-with = ends with
+rule-attachments-some = has attachments
+rule-attachments-none = has no attachments
+rule-then = Do this
+rule-move-to = Move to
+rule-move-nowhere = Don't move
+rule-move-trash = Trash (delete)
+rule-summary-and = and
+rule-summary-or = or
+rule-summary-text = { $field } { $operator } “{ $value }”
+rule-summary-attachments = Has attachments
+rule-summary-no-attachments = Has no attachments

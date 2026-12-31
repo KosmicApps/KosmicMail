@@ -15,11 +15,15 @@ use tokio::sync::mpsc;
 use super::{
     Change, Contact, Folder, Mail, MailId,
     cache::{self, Cache, Snapshot},
-    remote::{DownloadEvent, Error},
+    remote::{self, DownloadEvent, Error, Stream},
+    sorting::{self, Failure, Matches},
     threads::ThreadHeaders,
 };
 use crate::{
-    features::accounts::{self, Account},
+    features::{
+        accounts::{self, Account},
+        rules::{Destination, Rule, engine::Outcome},
+    },
     fl,
 };
 
@@ -145,6 +149,7 @@ pub(super) async fn sync(
     folder: Folder,
     downloads: mpsc::UnboundedSender<DownloadEvent>,
     stream_headers: bool,
+    rules: Vec<Rule>,
 ) -> Result<Snapshot, Error> {
     if folder_name(folder).is_none() {
         return Ok(Snapshot::default());
@@ -162,59 +167,31 @@ pub(super) async fn sync(
         let cache = cache.filter(|_| lock.is_some());
         let previous = cache.as_ref().and_then(|cache| cache.snapshot(folder));
         let folder_name = folder_name(folder).ok_or(GraphError::WrongFolder)?;
-        let params = MsgraphMessagesListParams {
-            top: Some(100),
-            select: Some(concat!(
-                "id,subject,from,sender,toRecipients,receivedDateTime,sentDateTime,",
-                "isRead,flag,internetMessageId,internetMessageHeaders"
-            )),
-            orderby: Some("receivedDateTime desc"),
-            ..Default::default()
+        let record = cache
+            .as_ref()
+            .filter(|_| folder == Folder::Inbox)
+            .and_then(Cache::sort_record);
+        let stream = Stream::new(stream_headers, &rules, record.as_ref());
+        let mut snapshot = Snapshot {
+            messages: list_messages(client, &account, folder_name, &downloads, &stream)?,
+            ..Snapshot::default()
         };
-
-        let mut page = client.messages_list(Some(folder_name), &params)?.response;
-        let mut messages = Vec::new();
-        let mut seen_messages = HashSet::new();
-        let mut seen_links = HashSet::new();
-        loop {
-            if downloads.is_closed() {
-                return Err(GraphError::Cancelled);
-            }
-            let batch: Vec<_> = page
-                .value
-                .into_iter()
-                .filter(|message| {
-                    !message.id.is_empty() && seen_messages.insert(message.id.clone())
-                })
-                .map(|message| into_mail(&account, folder_name, message))
-                .collect();
-            if stream_headers && !batch.is_empty() {
-                let _ = downloads.send(DownloadEvent::HeadersReady(batch.clone()));
-            }
-            messages.extend(batch);
-            let Some(next) = page.next_link else { break };
-            if !seen_links.insert(next.clone()) {
-                return Err(GraphError::InvalidPage);
-            }
-            page = client.page_get(&next, Some(100))?.response;
-        }
-
-        let snapshot = Snapshot {
-            messages,
-            uid_validity: None,
-        };
-        let new_count = if folder == Folder::Inbox {
-            previous.map_or(0, |previous| {
+        let mut new_count = 0;
+        if folder == Folder::Inbox {
+            let announce = cache.as_ref().map_or_else(Vec::new, |cache| {
+                let mut server = GraphServer { client, cache };
+                remote::sort_inbox(&mut server, &rules, record, cache, &mut snapshot).announce
+            });
+            if let Some(previous) = previous {
                 let known: HashSet<_> = previous.messages.iter().map(|mail| &mail.id).collect();
-                snapshot
+                new_count = snapshot
                     .messages
                     .iter()
+                    .chain(&announce)
                     .filter(|mail| mail.unread && !known.contains(&mail.id))
-                    .count()
-            })
-        } else {
-            0
-        };
+                    .count();
+            }
+        }
         if let Some(cache) = cache {
             let _ = cache.save_snapshot(folder, &snapshot);
         }
@@ -227,6 +204,198 @@ pub(super) async fn sync(
         tokio::spawn(super::notifications::new_mail(account_id, new_count));
     }
     Ok(snapshot)
+}
+
+/// Lists every message in a folder, newest first, showing them in the list
+/// as they arrive.
+fn list_messages(
+    client: &mut MsgraphClientStd,
+    account: &Account,
+    folder_name: &str,
+    downloads: &mpsc::UnboundedSender<DownloadEvent>,
+    stream: &Stream<'_>,
+) -> Result<Vec<Mail>, GraphError> {
+    let params = MsgraphMessagesListParams {
+        top: Some(100),
+        select: Some(concat!(
+            "id,subject,from,sender,toRecipients,receivedDateTime,sentDateTime,",
+            "isRead,flag,internetMessageId,internetMessageHeaders"
+        )),
+        orderby: Some("receivedDateTime desc"),
+        ..Default::default()
+    };
+
+    let mut page = client.messages_list(Some(folder_name), &params)?.response;
+    let mut messages = Vec::new();
+    let mut seen_messages = HashSet::new();
+    let mut seen_links = HashSet::new();
+    loop {
+        if downloads.is_closed() {
+            return Err(GraphError::Cancelled);
+        }
+        let batch: Vec<_> = page
+            .value
+            .into_iter()
+            .filter(|message| !message.id.is_empty() && seen_messages.insert(message.id.clone()))
+            .map(|message| into_mail(account, folder_name, message))
+            .collect();
+        let shown: Vec<_> = batch
+            .iter()
+            .filter(|mail| stream.shows(mail))
+            .cloned()
+            .collect();
+        if !shown.is_empty() {
+            let _ = downloads.send(DownloadEvent::HeadersReady(shown));
+        }
+        messages.extend(batch);
+        let Some(next) = page.next_link else { break };
+        if !seen_links.insert(next.clone()) {
+            return Err(GraphError::InvalidPage);
+        }
+        page = client.page_get(&next, Some(100))?.response;
+    }
+    Ok(messages)
+}
+
+/// Reads and changes Inbox messages for the rules.
+struct GraphServer<'a> {
+    client: &'a mut MsgraphClientStd,
+    cache: &'a Cache,
+}
+
+/// Whether the server turned a request down or can't be reached. A 401
+/// means the access token ran out, so nothing else will work either.
+fn graph_failure(error: MsgraphClientStdError) -> Failure {
+    eprintln!("mail: Microsoft Graph rules: {error}");
+    match GraphError::from(error).status() {
+        Some(status) if status != 401 => Failure::Refused,
+        _ => Failure::Disconnected,
+    }
+}
+
+impl sorting::Server for GraphServer<'_> {
+    fn read(&mut self, mail: &Mail) -> Result<Option<Arc<[u8]>>, Failure> {
+        let id = mail.id.graph_id.as_deref().ok_or(Failure::Refused)?;
+        let path = self.cache.body_path(&mail.id);
+        if let Ok(bytes) = std::fs::read(&path) {
+            return Ok(Some(bytes.into()));
+        }
+        let bytes = self
+            .client
+            .message_get_raw(id)
+            .map_err(graph_failure)?
+            .response;
+        if bytes.len() > remote::MAX_BODY_BYTES {
+            return Ok(None);
+        }
+        let _ = cache::save_body(&path, &bytes);
+        Ok(Some(bytes.into()))
+    }
+
+    fn apply(&mut self, mail: &Mail, outcome: &Outcome) -> Result<(), Failure> {
+        let id = mail.id.graph_id.as_deref().ok_or(Failure::Refused)?;
+        if outcome.mark_read {
+            set_read(self.client, id, true).map_err(graph_failure)?;
+        }
+        if outcome.star {
+            set_flagged(self.client, id, true).map_err(graph_failure)?;
+        }
+        let name = match &outcome.destination {
+            None => return Ok(()),
+            Some(Destination::Archive) => "archive",
+            Some(Destination::Junk) => "junkemail",
+            Some(Destination::Trash) => "deleteditems",
+            Some(Destination::Folder { .. }) => return Err(Failure::MissingDestination),
+        };
+        let Err(error) = self.client.message_move(id, name) else {
+            return Ok(());
+        };
+        let error = GraphError::from(error);
+        // Not found can mean the message or the folder.
+        if error.status() == Some(404)
+            && self
+                .client
+                .mail_folder_get(name)
+                .is_err_and(|error| GraphError::from(error).status() == Some(404))
+        {
+            return Err(Failure::MissingDestination);
+        }
+        Err(match error {
+            GraphError::Request(error) => graph_failure(error),
+            _ => Failure::Refused,
+        })
+    }
+}
+
+pub(super) async fn find_matches(account: Account, rules: Vec<Rule>) -> Result<Matches, Error> {
+    with_client(account.id, move |client| {
+        let cache = Cache::for_account(&account).ok_or(GraphError::Cancelled)?;
+        let _lock = cache
+            .sync_lock(Folder::Inbox)
+            .map_err(|_| GraphError::Cancelled)?;
+        let (downloads, _progress) = mpsc::unbounded_channel();
+        let messages = list_messages(client, &account, "inbox", &downloads, &Stream::Off)?;
+        let mut server = GraphServer {
+            client,
+            cache: &cache,
+        };
+        sorting::find(&mut server, &rules, messages)
+            .map(Matches)
+            .map_err(|_| GraphError::Cancelled)
+    })
+    .await
+    .map_err(|error| error.mailbox_error(Error::Fetch))
+}
+
+pub(super) async fn apply_matches(account: Account, matches: Matches) -> Result<usize, Error> {
+    with_client(account.id, move |client| {
+        let cache = Cache::for_account(&account).ok_or(GraphError::Cancelled)?;
+        let _lock = cache
+            .sync_lock(Folder::Inbox)
+            .map_err(|_| GraphError::Cancelled)?;
+        let mut server = GraphServer {
+            client,
+            cache: &cache,
+        };
+        Ok(remote::carry_out_matches(
+            &mut server,
+            matches.clone(),
+            &cache,
+        ))
+    })
+    .await
+    .map_err(|error| error.mailbox_error(Error::ChangeFailed))
+}
+
+fn set_read(
+    client: &mut MsgraphClientStd,
+    id: &str,
+    read: bool,
+) -> Result<(), MsgraphClientStdError> {
+    let change = MsgraphMessage {
+        is_read: Some(read),
+        ..Default::default()
+    };
+    client.message_update(id, &change).map(|_| ())
+}
+
+fn set_flagged(
+    client: &mut MsgraphClientStd,
+    id: &str,
+    flagged: bool,
+) -> Result<(), MsgraphClientStdError> {
+    let flag_status = if flagged {
+        MsgraphFlagStatus::Flagged
+    } else {
+        MsgraphFlagStatus::NotFlagged
+    };
+    let change = MsgraphMessage {
+        flag: Some(MsgraphFollowupFlag {
+            flag_status: Some(flag_status),
+        }),
+        ..Default::default()
+    };
+    client.message_update(id, &change).map(|_| ())
 }
 
 /// The starred (flagged) messages of the whole mailbox, except those in
@@ -426,31 +595,8 @@ pub(super) async fn change(
                     let _ = std::fs::remove_file(cache.body_path(&id));
                 }
             }
-            Change::Seen(read) => {
-                client.message_update(
-                    &graph_id,
-                    &MsgraphMessage {
-                        is_read: Some(read),
-                        ..Default::default()
-                    },
-                )?;
-            }
-            Change::Flagged(flagged) => {
-                let flag_status = if flagged {
-                    MsgraphFlagStatus::Flagged
-                } else {
-                    MsgraphFlagStatus::NotFlagged
-                };
-                client.message_update(
-                    &graph_id,
-                    &MsgraphMessage {
-                        flag: Some(MsgraphFollowupFlag {
-                            flag_status: Some(flag_status),
-                        }),
-                        ..Default::default()
-                    },
-                )?;
-            }
+            Change::Seen(read) => set_read(client, &graph_id, read)?,
+            Change::Flagged(flagged) => set_flagged(client, &graph_id, flagged)?,
         }
         if let Some(cache) = cache
             && let Some(mut snapshot) = cache.snapshot(folder)
