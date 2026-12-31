@@ -41,11 +41,29 @@ pub(super) fn prepare(html: &str, images: &HashMap<String, String>) -> Result<St
         .map_err(|error| format!("Could not prepare the email body: {error}"))
 }
 
+/// Plain text as HTML that keeps its lines. The blank lines between
+/// paragraphs become a gap of half a line, which reads better.
 pub(super) fn plain_text_html(text: &str) -> String {
-    format!(
-        r#"<!doctype html><pre style="white-space:pre-wrap;overflow-wrap:anywhere">{}</pre>"#,
-        linkify(text)
-    )
+    let mut html =
+        String::from(r#"<!doctype html><div style="white-space:pre-wrap;overflow-wrap:anywhere">"#);
+    let mut lines = text.trim_end().lines().peekable();
+    while lines.peek().is_some() {
+        let mut paragraph = Vec::new();
+        while let Some(line) = lines.next_if(|line| !line.trim().is_empty()) {
+            paragraph.push(line);
+        }
+        let mut gap = 0;
+        while lines.next_if(|line| line.trim().is_empty()).is_some() {
+            gap += 12;
+        }
+        let paragraph = linkify(&paragraph.join("\n"));
+        let _ = write!(
+            html,
+            r#"<div style="margin-bottom:{gap}px">{paragraph}</div>"#
+        );
+    }
+    html.push_str("</div>");
+    html
 }
 
 fn escape(text: &str) -> String {
@@ -127,13 +145,19 @@ mod tests {
 
     #[test]
     fn plain_text_is_escaped_and_words_containing_http_are_left_alone() {
-        assert_eq!(linkify("<b> xhttp://a https://"), "&lt;b&gt; xhttp://a https://");
+        assert_eq!(
+            linkify("<b> xhttp://a https://"),
+            "&lt;b&gt; xhttp://a https://"
+        );
     }
 
     #[test]
     fn link_targets_are_removed() {
-        let html = prepare(r#"<a href="https://example.com" target="_blank">x</a>"#, &HashMap::new())
-            .unwrap();
+        let html = prepare(
+            r#"<a href="https://example.com" target="_blank">x</a>"#,
+            &HashMap::new(),
+        )
+        .unwrap();
         assert_eq!(html, r#"<a href="https://example.com">x</a>"#);
     }
 }

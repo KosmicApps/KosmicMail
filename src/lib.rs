@@ -3,4 +3,4 @@
 #[path = "features/email/mod.rs"]
 mod email;
 
-pub use email::{EmailBody, EmailView, PreparedEmail};
+pub use email::{Colours, EmailBody, EmailView, PreparedEmail};

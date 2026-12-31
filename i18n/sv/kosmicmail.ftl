@@ -16,7 +16,6 @@ repository = Källkod
 app-menu = Meny
 settings = Inställningar
 mail-display = Visa
-mail-hide-footer = Dölj statusfoten
 settings-error = Kunde inte ladda eller spara program inställningar.
 welcome = Välkommen till COSMIC! ✨
 page-id = Sida { $num }
@@ -127,8 +126,6 @@ mail-open-message = Öppna meddelande
 mail-no-reply-address = Detta meddelande saknar svarsadress.
 mail-move-to-inbox = Flytta till inkorgen
 mail-refresh-syncing = Kontrollerar efter e-post…
-mail-checking-inbox = Kontrollerar inkorgen efter nya meddelanden…
-mail-status-idle = Redo
 mail-status-no-accounts = Inga e-postkonton
 mail-status-sync-failed = Viss e-post kunde inte synkroniseras
 mail-status-inbox-failed = Kunde inte kontrollera inkorgen
@@ -154,10 +151,6 @@ mail-use-dark-theme = Använd mörkt tema
 mail-use-light-theme = Använd ljust tema 
 mail-use-desktop-theme = Följ skrivbordstema
 
-message-actions = Knappar för meddelandeåtgärder
-message-actions-icon-only = Ikon endast
-message-actions-text-only = Text endast
-message-actions-icon-and-text = Icon + text
 forward = Vidarebefordra
 archive-message = Arkiv
 spam-message = Spam
@@ -170,7 +163,6 @@ mark-message-unread = Markera som oläst
 junk-folder = Spam
 mail-destination-unavailable = Detta konto har ingen matchande målmapp.
 mail-change-failed = E-postservern kunde inte utföra den här åtgärden.
-mail-change-working = Uppdaterar meddelanden…
 forward-draft-exists = Ett utkast är redan öppet eller sparat för den här sessionen.
 forward-subject = Fwd: { $subject }
 forwarded-message =
@@ -192,7 +184,7 @@ attach-files = Bifoga filer
 discard-draft = Släng utkast
 discard-draft-confirm = Släng detta utkast och dess sparade bilagor?
 compose-cancel = Avbryt
-save-and-close-draft = Spara och stäng 
+compose-account = Konto
 compose-from = Från
 compose-from-alias = { $address } (via { $account })
 send-as = Avsändaradresser
@@ -238,9 +230,6 @@ bulk-dragging = { $count } meddelanden
 shortcut-select-all = Markera alla meddelanden
 mail-permanent-delete-unsupported = Denna e-postserver stöder inte permanent borttagning av ett enskilt meddelande från Papperskorgen.
 
-mail-expand-thread = Expandera tråd
-mail-collapse-thread = Fäll in tråd
-mail-thread-count = { $count } meddelanden
 
 account-menu = Kontoalternativ
 account-menu-rules = Regler…
@@ -250,7 +239,6 @@ account-enabled = Använd det här kontot i KosmicMail
 account-connection = Anslutning
 account-reconnect-description = Logga in hos { $provider } igen, till exempel om e-posten slutar laddas.
 account-save-changes = Spara ändringar
-compose-account = Från konto
 
 rules = Regler
 rules-description = Regler sorterar ny e-post i inkorgen uppifrån och ned medan KosmicMail är igång. När en regel har flyttat ett meddelande hoppas reglerna under den över.
@@ -306,3 +294,59 @@ rule-summary-or = eller
 rule-summary-text = { $field } { $operator } ”{ $value }”
 rule-summary-attachments = Har bilagor
 rule-summary-no-attachments = Har inga bilagor
+
+date-today = Idag
+date-yesterday = Igår
+date-monday = måndag
+date-tuesday = tisdag
+date-wednesday = onsdag
+date-thursday = torsdag
+date-friday = fredag
+date-saturday = lördag
+date-sunday = söndag
+date-jan = jan.
+date-feb = feb.
+date-mar = mars
+date-apr = apr.
+date-may = maj
+date-jun = juni
+date-jul = juli
+date-aug = aug.
+date-sep = sep.
+date-oct = okt.
+date-nov = nov.
+date-dec = dec.
+date-day-month = { $day } { $month }
+date-day-month-year = { $day } { $month } { $year }
+date-with-time = { $day }, { $time }
+
+window-minimize = Minimera
+window-maximize = Maximera
+window-restore = Återställ
+window-close = Stäng
+hide-folders = Dölj mappar
+show-folders = Visa mappar
+sort-by = Sortera efter
+list-unread = { $count } { $count ->
+    [one] oläst
+   *[other] olästa
+}
+list-messages = { $count ->
+    [one] Ett meddelande
+   *[other] { $count } meddelanden
+}
+moved-to = Flyttat till { $folder }
+undo = Ångra
+you = Du
+you-in-a-sentence = dig
+sent-to = Till { $names }
+names-two = { $first } och { $second }
+names-many = { $first }, { $second } och { $count ->
+    [one] en till
+   *[other] { $count } till
+}
+conversation-with = { $count } meddelanden med { $names }
+more-messages = { $count } meddelanden till
+reply-to = Svara { $name }…
+copy-address-of = Kopiera { $who }
+draft-saved = Utkast sparat

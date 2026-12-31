@@ -3,7 +3,8 @@
 //! Actions on every checked message at once, and the pane that offers them
 //! in place of the reader while several messages are checked.
 
-use super::{AppModel, Message, Task};
+use super::style::{self, Palette, Tone};
+use super::{AppModel, Message, Task, chrome};
 use crate::features::mailbox::{Change, Folder};
 use crate::fl;
 use cosmic::iced::{Alignment, Length};
@@ -32,7 +33,8 @@ impl AppModel {
                 return Task::none();
             }
             BulkAction::Move(Folder::Trash) if self.mailbox.folder() == Folder::Trash => {
-                self.permanent_delete = Some(ids);
+                let whole = ids.iter().flat_map(|id| self.mailbox.conversation_ids(id));
+                self.permanent_delete = Some(whole.collect());
                 return Task::none();
             }
             BulkAction::Move(folder) if folder == self.mailbox.folder() => return Task::none(),
@@ -43,11 +45,7 @@ impl AppModel {
         if change.removes_message() {
             self.mailbox.clear_checked();
         }
-        let tasks: Vec<_> = ids
-            .into_iter()
-            .map(|id| self.change_mail(id, change))
-            .collect();
-        Task::batch(tasks)
+        self.change_mail(&ids, change)
     }
 
     /// Shown in place of the reader while several messages are checked.
@@ -57,9 +55,13 @@ impl AppModel {
         let any_unread = checked.iter().any(|mail| mail.unread);
         let any_unstarred = checked.iter().any(|mail| !mail.flagged);
         let action = |icon: &'static str, label: String, action: BulkAction| {
-            widget::button::standard(label)
-                .leading_icon(widget::icon::from_name(icon))
-                .on_press(Message::Bulk(action))
+            style::label_button(
+                Some(icon),
+                label,
+                36.0,
+                Tone::Card,
+                Some(Message::Bulk(action)),
+            )
         };
 
         let mut moves = widget::row::with_capacity(4).spacing(8);
@@ -89,11 +91,11 @@ impl AppModel {
         } else {
             fl!("delete-message")
         };
-        moves = moves.push(
-            widget::button::destructive(delete_label)
-                .leading_icon(widget::icon::from_name("user-trash-symbolic"))
-                .on_press(Message::Bulk(BulkAction::Move(Folder::Trash))),
-        );
+        moves = moves.push(action(
+            "user-trash-symbolic",
+            delete_label,
+            BulkAction::Move(Folder::Trash),
+        ));
 
         let marks = widget::row::with_capacity(2)
             .spacing(8)
@@ -112,9 +114,9 @@ impl AppModel {
             ))
             .push(action(
                 if any_unstarred {
-                    "starred-symbolic"
+                    style::STAR
                 } else {
-                    "non-starred-symbolic"
+                    style::STARRED
                 },
                 if any_unstarred {
                     fl!("star-message")
@@ -127,19 +129,39 @@ impl AppModel {
         let content = widget::column::with_capacity(5)
             .spacing(16)
             .align_x(Alignment::Center)
-            .push(widget::icon::from_name("mail-message-new-symbolic").size(48))
-            .push(widget::text::title3(fl!(
-                "bulk-selected",
-                count = checked.len()
-            )))
+            .push(
+                style::text(
+                    fl!("bulk-selected", count = checked.len()),
+                    22.0,
+                    28.0,
+                    Palette::active().ink,
+                )
+                .font(cosmic::font::bold()),
+            )
             .push(moves.wrap())
             .push(marks.wrap())
+            .push(style::label_button(
+                None,
+                fl!("bulk-clear"),
+                36.0,
+                Tone::Quiet,
+                Some(Message::Bulk(BulkAction::Clear)),
+            ));
+        let top = widget::row::with_capacity(2)
+            .push(widget::space::horizontal())
+            .push(self.main_window_buttons())
+            .align_y(Alignment::Center)
+            .height(36);
+        widget::column::with_capacity(2)
+            .push(chrome::title_bar(
+                widget::container(top).padding(10),
+                Message::Window,
+            ))
             .push(
-                widget::button::link(fl!("bulk-clear")).on_press(Message::Bulk(BulkAction::Clear)),
-            );
-        widget::container(content)
-            .center(Length::Fill)
-            .padding(24)
+                widget::container(content)
+                    .center(Length::Fill)
+                    .padding([0, 24, 56, 24]),
+            )
             .into()
     }
 }

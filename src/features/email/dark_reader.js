@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 (() => {
-    const canvas = [24, 24, 27];
-    const light = [247, 247, 248];
+    // Filled in with the app's colours.
+    const canvas = BACKGROUND_COLOUR;
+    const light = TEXT_COLOUR;
     const dark = [20, 21, 23];
 
     const parse = value => {

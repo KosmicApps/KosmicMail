@@ -86,19 +86,17 @@ impl Mailbox {
                     self.anchor = Some(id.clone());
                     return;
                 };
-                let rows: Vec<MailId> = self
-                    .thread_rows(query)
-                    .iter()
-                    .map(|row| row.mail.id.clone())
-                    .collect();
-                let (Some(start), Some(end)) = (
-                    rows.iter().position(|row| *row == anchor),
-                    rows.iter().position(|row| row == id),
-                ) else {
+                let rows = self.thread_rows(query);
+                let position = |id: &MailId| {
+                    let index = self.message_index(id);
+                    rows.iter().position(|row| row.contains(index))
+                };
+                let (Some(start), Some(end)) = (position(&anchor), position(id)) else {
                     return;
                 };
                 let (start, end) = (start.min(end), start.max(end));
-                self.checked = rows[start..=end].to_vec();
+                let checked = rows[start..=end].iter().map(|row| row.mail.id.clone());
+                self.checked = checked.collect();
                 // The anchor stays, so another Shift+click moves the far end.
                 self.anchor = Some(anchor);
             }

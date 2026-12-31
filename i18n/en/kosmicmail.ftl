@@ -16,7 +16,6 @@ repository = Repository
 app-menu = Menu
 settings = Settings
 mail-display = Display
-mail-hide-footer = Hide status footer
 settings-error = Could not load or save app settings.
 welcome = Welcome to COSMIC! ✨
 page-id = Page { $num }
@@ -146,8 +145,6 @@ mail-open-message = Open message
 mail-no-reply-address = This message has no reply address.
 mail-move-to-inbox = Move to Inbox
 mail-refresh-syncing = Checking for mail…
-mail-checking-inbox = Checking Inbox for new mail…
-mail-status-idle = Ready
 mail-status-no-accounts = No mail accounts
 mail-status-sync-failed = Some mail could not be synced
 mail-status-inbox-failed = Could not check the Inbox
@@ -173,10 +170,6 @@ mail-use-dark-theme = Use dark theme
 mail-use-light-theme = Use light theme
 mail-use-desktop-theme = Follow desktop theme
 
-message-actions = Message action buttons
-message-actions-icon-only = Icon only
-message-actions-text-only = Text only
-message-actions-icon-and-text = Icon + text
 forward = Forward
 archive-message = Archive
 spam-message = Spam
@@ -189,7 +182,6 @@ mark-message-unread = Mark as unread
 junk-folder = Spam
 mail-destination-unavailable = This account has no matching destination folder.
 mail-change-failed = The mail server could not apply this action.
-mail-change-working = Updating message…
 forward-draft-exists = A draft is already open or saved for this session.
 forward-subject = Fwd: { $subject }
 forwarded-message =
@@ -211,7 +203,7 @@ attach-files = Attach files
 discard-draft = Discard draft
 discard-draft-confirm = Discard this draft and its saved attachments?
 compose-cancel = Cancel
-save-and-close-draft = Save and close
+compose-account = Account
 compose-from = From
 compose-from-alias = { $address } (via { $account })
 send-as = Send-as addresses
@@ -257,9 +249,6 @@ bulk-dragging = { $count } messages
 shortcut-select-all = Select all messages
 mail-permanent-delete-unsupported = This mail server does not support permanently deleting a single message from Trash.
 
-mail-expand-thread = Expand thread
-mail-collapse-thread = Collapse thread
-mail-thread-count = { $count } messages
 
 account-menu = Account options
 account-menu-rules = Rules…
@@ -269,7 +258,6 @@ account-enabled = Use this account in KosmicMail
 account-connection = Connection
 account-reconnect-description = Sign in to { $provider } again, for example if mail stops loading.
 account-save-changes = Save changes
-compose-account = From account
 
 rules = Rules
 rules-description = Rules sort new Inbox mail from top to bottom while KosmicMail is running. Once a rule moves a message, the rules below it are skipped.
@@ -325,3 +313,56 @@ rule-summary-or = or
 rule-summary-text = { $field } { $operator } “{ $value }”
 rule-summary-attachments = Has attachments
 rule-summary-no-attachments = Has no attachments
+
+date-today = Today
+date-yesterday = Yesterday
+date-monday = Monday
+date-tuesday = Tuesday
+date-wednesday = Wednesday
+date-thursday = Thursday
+date-friday = Friday
+date-saturday = Saturday
+date-sunday = Sunday
+date-jan = Jan
+date-feb = Feb
+date-mar = Mar
+date-apr = Apr
+date-may = May
+date-jun = Jun
+date-jul = Jul
+date-aug = Aug
+date-sep = Sep
+date-oct = Oct
+date-nov = Nov
+date-dec = Dec
+date-day-month = { $day } { $month }
+date-day-month-year = { $day } { $month } { $year }
+date-with-time = { $day }, { $time }
+
+window-minimize = Minimise
+window-maximize = Maximise
+window-restore = Restore
+window-close = Close
+hide-folders = Hide folders
+show-folders = Show folders
+sort-by = Sort by
+list-unread = { $count } unread
+list-messages = { $count ->
+    [one] One message
+   *[other] { $count } messages
+}
+moved-to = Moved to { $folder }
+undo = Undo
+you = You
+you-in-a-sentence = you
+sent-to = To { $names }
+names-two = { $first } and { $second }
+names-many = { $first }, { $second } and { $count ->
+    [one] one other
+   *[other] { $count } others
+}
+conversation-with = { $count } messages with { $names }
+more-messages = { $count } more messages
+reply-to = Reply to { $name }…
+copy-address-of = Copy { $who }
+draft-saved = Draft saved

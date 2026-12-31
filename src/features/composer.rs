@@ -5,6 +5,7 @@ mod store;
 mod view;
 
 use crate::{
+    app::chrome::WindowAction,
     features::{accounts::Account, mailbox::Mail},
     fl,
 };
@@ -14,7 +15,7 @@ use cosmic::{
     dialog::file_chooser,
     iced::{self, Subscription, widget::text_editor, window},
 };
-use lettre::message::Mailboxes;
+use lettre::message::{Mailbox, Mailboxes};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use uuid::Uuid;
@@ -50,6 +51,8 @@ pub enum Message {
     Send,
     Retry,
     Sent(Uuid, Result<(), delivery::Error>),
+    /// Handled by the app, which owns the window.
+    Window(WindowAction),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -179,7 +182,7 @@ impl Session {
         if draft.delivery == Delivery::Pending {
             draft.delivery = Delivery::Uncertain;
         }
-        Self {
+        let mut session = Self {
             dirty: !draft.is_empty(),
             body: text_editor::Content::with_text(&draft.body),
             extra_recipients: (1..3)
@@ -191,7 +194,13 @@ impl Session {
             sending: false,
             retrying: false,
             confirm_discard: false,
+        };
+        // Show the addresses a reply starts with as recipients, not as text.
+        for field in 0..3 {
+            session.commit_addresses(field);
         }
+        session.invalid_address = None;
+        session
     }
 
     fn busy(&self) -> bool {
@@ -258,7 +267,6 @@ impl Composer {
         self.send_as = send_as;
     }
 
-
     /// The send-as address of `account` that a message was delivered to, so
     /// a reply or forward goes out from the same alias.
     fn alias_for(&self, account: Uuid, addressed_to: &[String]) -> Option<String> {
@@ -273,20 +281,43 @@ impl Composer {
         self.active.as_ref().is_some_and(|session| session.sending)
     }
 
+    /// Whether it's asking if the draft should be discarded.
+    pub fn confirms_discard(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|session| session.confirm_discard)
+    }
+
+    /// Puts the cursor where writing starts: at the recipients, or in the
+    /// text if there already are some.
+    pub fn focus(&self) -> Task<Message> {
+        let addressed = self
+            .active
+            .as_ref()
+            .is_some_and(|session| !session.draft.recipients[0].is_empty());
+        iced::runtime::task::widget(iced::advanced::widget::operation::focusable::focus(
+            if addressed {
+                view::body_id()
+            } else {
+                view::to_id()
+            },
+        ))
+    }
+
     pub fn is_open(&self) -> bool {
         self.active.is_some()
     }
 
-    pub fn subscription(&self, main_window: Option<window::Id>) -> Subscription<Message> {
+    pub fn subscription(&self, window: Option<window::Id>) -> Subscription<Message> {
         if !self.is_open() {
             return Subscription::none();
         }
         Subscription::batch([
             iced::time::every(Duration::from_secs(2)).map(|_| Message::Autosave),
             window::events()
-                .with(main_window)
-                .filter_map(|(main, (id, event))| match event {
-                    window::Event::FileDropped(paths) if main == Some(id) => {
+                .with(window)
+                .filter_map(|(window, (id, event))| match event {
+                    window::Event::FileDropped(paths) if window == Some(id) => {
                         Some(Message::Drop(paths))
                     }
                     _ => None,
@@ -330,7 +361,11 @@ impl Composer {
     ) -> Task<Message> {
         let mut draft = Draft::new(Some(mail.id.account));
         draft.from = self.alias_for(mail.id.account, addressed_to);
-        draft.inputs[0] = address.to_owned();
+        let named = (address == mail.address && mail.sender != mail.address)
+            .then(|| address.parse().ok())
+            .flatten()
+            .map(|address| Mailbox::new(Some(mail.sender.clone()), address));
+        draft.inputs[0] = named.map_or_else(|| address.to_owned(), |mailbox| mailbox.to_string());
         draft.subject = if mail
             .subject
             .get(..3)
@@ -726,7 +761,11 @@ impl Mailto {
         }
         // Percent-decode only: in mailto links `+` is a literal character,
         // as in `name+tag@example.com`, not an encoded space.
-        let decode = |text: &str| urlencoding::decode(text).ok().map(std::borrow::Cow::into_owned);
+        let decode = |text: &str| {
+            urlencoding::decode(text)
+                .ok()
+                .map(std::borrow::Cow::into_owned)
+        };
         let addresses = |text: &str| -> Vec<String> {
             decode(text)
                 .unwrap_or_default()
@@ -746,9 +785,7 @@ impl Mailto {
                 "cc" => mailto.recipients[1].extend(addresses(value)),
                 "bcc" => mailto.recipients[2].extend(addresses(value)),
                 "subject" => {
-                    mailto.subject = decode(value)
-                        .unwrap_or_default()
-                        .replace(['\r', '\n'], " ");
+                    mailto.subject = decode(value).unwrap_or_default().replace(['\r', '\n'], " ");
                 }
                 "body" => {
                     mailto.body = decode(value)

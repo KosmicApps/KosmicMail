@@ -219,7 +219,7 @@ fn list_messages(
         top: Some(100),
         select: Some(concat!(
             "id,subject,from,sender,toRecipients,receivedDateTime,sentDateTime,",
-            "isRead,flag,internetMessageId,internetMessageHeaders"
+            "isRead,flag,bodyPreview,hasAttachments,internetMessageId,internetMessageHeaders"
         )),
         orderby: Some("receivedDateTime desc"),
         ..Default::default()
@@ -413,7 +413,7 @@ pub(super) async fn starred(account: Account) -> Result<Vec<Mail>, Error> {
             top: Some(100),
             select: Some(concat!(
                 "id,subject,from,sender,toRecipients,receivedDateTime,sentDateTime,",
-                "isRead,flag,internetMessageId,internetMessageHeaders,parentFolderId"
+                "isRead,flag,bodyPreview,hasAttachments,internetMessageId,internetMessageHeaders,parentFolderId"
             )),
             filter: Some("flag/flagStatus eq 'flagged'"),
             ..Default::default()
@@ -530,6 +530,10 @@ fn into_mail(account: &Account, folder: &str, message: MsgraphMessage) -> Mail {
             .map(|date| date.format("%Y-%m-%d").to_string())
             .unwrap_or_default(),
         thread: Some(thread),
+        preview: message
+            .body_preview
+            .map(|text| crate::features::reader::one_line(&text)),
+        has_attachment: message.has_attachments == Some(true),
     }
 }
 

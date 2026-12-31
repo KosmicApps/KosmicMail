@@ -219,6 +219,8 @@ mod tests {
                     time: String::new(),
                     timestamp: 0,
                     thread: None,
+                    preview: None,
+                    has_attachment: false,
                 })
                 .collect(),
         }

@@ -12,8 +12,10 @@ mod sorting;
 mod threads;
 
 pub use actions::Change;
-pub use list::{ComposeAction, RowAction};
-pub use model::{Contact, CustomFolder, Folder, Mail, MailId, Removal, dedupe_by_message_id};
+pub use list::{ComposeAction, RowAction, without_reply_prefix};
+pub use model::{
+    Contact, CustomFolder, Folder, Mail, MailId, Removal, Summary, dedupe_by_message_id, picture,
+};
 pub(crate) use remote::custom_folders;
 pub use selection::{DRAG_MIME, DragMessages, Extend};
 pub use sorting::{Matches, destination_missing};
@@ -23,6 +25,7 @@ use cosmic::iced::{
     widget::scrollable,
 };
 use cosmic::widget::{self, nav_bar};
+use remote::Prefetch;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -31,7 +34,6 @@ use std::{
 use threads::{Filter, ThreadRow, Threads};
 
 const MESSAGES_PER_PAGE: usize = 50;
-pub const CONTENT_GUTTER: u16 = 8;
 
 #[derive(Clone, Debug)]
 pub enum Message {
@@ -40,7 +42,6 @@ pub enum Message {
     DragStart(MailId),
     /// A drag ended without a drop on a folder.
     DragCancel,
-    ToggleThread(MailId),
     RowAction(MailId, RowAction),
     MenuSurface(cosmic::surface::Action<Message>),
     Step(isize),
@@ -56,6 +57,13 @@ pub enum Message {
     Loaded(u64, remote::FolderContents),
     Download(u64, Option<remote::DownloadEvent>),
     Changed(Folder, MailId, Change, Result<(), remote::Error>),
+    /// The time to undo a move is over.
+    Release(u64),
+    Undo,
+    /// The Sent folder of an account, whose replies complete conversations.
+    Sent(uuid::Uuid, Option<remote::FolderContents>),
+    /// What a message in the open conversation says.
+    Summarised(MailId, Summary),
 }
 
 /// A folder of one account: what a sidebar entry opens.
@@ -113,8 +121,16 @@ pub struct Mailbox {
     status: Status,
     contents: remote::FolderContents,
     threads: RefCell<Option<Threads>>,
-    expanded_threads: HashSet<MailId>,
+    /// The headers of an account's Sent folder, newest first.
+    sent: Option<(uuid::Uuid, Vec<Mail>)>,
+    /// The message to read, if it isn't the selected one: another from the
+    /// same conversation.
+    open_message: Option<MailId>,
     pending_changes: Vec<actions::PendingChange>,
+    held: Option<actions::HeldMove>,
+    held_batch: u64,
+    /// The running sync follows a change, so there's no need to mention it.
+    quiet_sync: bool,
     /// The server's count of unread messages, per folder that shows one.
     unread: HashMap<Place, u32>,
     /// The list shows only unread messages.
@@ -142,9 +158,9 @@ pub enum SortOrder {
 }
 
 impl SortOrder {
-    const ALL: [Self; 2] = [Self::NewestFirst, Self::OldestFirst];
+    pub const ALL: [Self; 2] = [Self::NewestFirst, Self::OldestFirst];
 
-    fn label(self) -> String {
+    pub fn label(self) -> String {
         match self {
             Self::NewestFirst => crate::fl!("mail-sort-newest-first"),
             Self::OldestFirst => crate::fl!("mail-sort-oldest-first"),
@@ -173,7 +189,6 @@ pub enum FetchActivity {
 }
 
 pub enum Activity {
-    Changing,
     NoAccounts,
     SettingsError,
     SyncFailed,
@@ -203,8 +218,12 @@ impl Mailbox {
             status: Status::NoAccounts,
             contents: remote::FolderContents::default(),
             threads: RefCell::new(None),
-            expanded_threads: HashSet::new(),
+            sent: None,
+            open_message: None,
             pending_changes: Vec::new(),
+            held: None,
+            held_batch: 0,
+            quiet_sync: false,
             unread: HashMap::new(),
             unread_only: false,
             checked: Vec::new(),
@@ -226,13 +245,10 @@ impl Mailbox {
                 total: self.downloads.total,
             });
         }
-        self.syncing.then_some(FetchActivity::Checking)
+        (self.syncing && !self.quiet_sync).then_some(FetchActivity::Checking)
     }
 
     pub fn activity(&self) -> Activity {
-        if !self.pending_changes.is_empty() {
-            return Activity::Changing;
-        }
         match self.status {
             Status::NoAccounts => Activity::NoAccounts,
             Status::SettingsError(_) => Activity::SettingsError,
@@ -249,7 +265,8 @@ impl Mailbox {
         self.page = 0;
         self.contents = remote::FolderContents::default();
         self.invalidate_threads();
-        self.start_sync(accounts, true, true)
+        self.open_message = None;
+        self.start_sync(accounts, true, Prefetch::All)
     }
 
     /// Syncs again after the server changed, even if a sync is running.
@@ -257,7 +274,9 @@ impl Mailbox {
         &mut self,
         accounts: &crate::features::accounts::Accounts,
     ) -> cosmic::Task<Message> {
-        self.start_sync(accounts, false, true)
+        let task = self.start_sync(accounts, false, Prefetch::All);
+        self.quiet_sync = true;
+        task
     }
 
     pub fn refresh(
@@ -267,17 +286,25 @@ impl Mailbox {
         if self.syncing {
             return cosmic::Task::none();
         }
-        self.start_sync(accounts, false, true)
+        self.start_sync(accounts, false, Prefetch::All)
     }
 
+    /// Checks the open Inbox for new mail. `prefetch` also downloads the
+    /// new messages, so that the list can show how they start.
     pub fn poll_inbox(
         &mut self,
         accounts: &crate::features::accounts::Accounts,
+        prefetch: bool,
     ) -> cosmic::Task<Message> {
         if self.syncing {
             return cosmic::Task::none();
         }
-        self.start_sync(accounts, false, false)
+        let prefetch = if prefetch {
+            Prefetch::New
+        } else {
+            Prefetch::Off
+        };
+        self.start_sync(accounts, false, prefetch)
     }
 
     pub fn is_current_request(&self, request: u64) -> bool {
@@ -298,9 +325,10 @@ impl Mailbox {
         &mut self,
         accounts: &crate::features::accounts::Accounts,
         show_cached: bool,
-        prefetch: bool,
+        prefetch: Prefetch,
     ) -> cosmic::Task<Message> {
         self.cancel_sync();
+        self.quiet_sync = false;
         self.request += 1;
         self.syncing = false;
         self.downloads = Downloads::default();
@@ -385,6 +413,14 @@ impl Mailbox {
             }
             Some(remote::DownloadEvent::Saved(saved)) => self.downloads.saved += saved,
             Some(remote::DownloadEvent::Finished) => self.downloads.active -= 1,
+            Some(remote::DownloadEvent::Summaries(summaries)) => {
+                let mut summaries: HashMap<_, _> = summaries.into_iter().collect();
+                for mail in &mut self.contents.messages {
+                    if let Some(summary) = summaries.remove(&mail.id) {
+                        mail.summarise(summary);
+                    }
+                }
+            }
             None => {
                 self.downloads = Downloads::default();
                 self.headers = Downloads::default();
@@ -474,7 +510,7 @@ impl Mailbox {
                         icon: place.folder.icon(),
                         indent: self.nav.indent(*id).unwrap_or(0),
                         active: self.place == Some(*place),
-                        unread: self.unread.get(place).copied().unwrap_or(0),
+                        unread: self.unread_in(*place),
                         place: *place,
                         removal: match place.folder {
                             Folder::Custom(id) => id.get().removal,
@@ -484,6 +520,30 @@ impl Mailbox {
                 }
             })
             .collect()
+    }
+
+    /// A folder's unread messages, if it shows them. The open folder counts
+    /// its own list, so the number is right as soon as a message is read.
+    fn unread_in(&self, place: Place) -> u32 {
+        if self.place == Some(place)
+            && place.folder.shows_unread()
+            && matches!(self.status, Status::Loaded)
+            && !self.contents.messages.is_empty()
+        {
+            return u32::try_from(self.unread_count()).unwrap_or(u32::MAX);
+        }
+        self.unread.get(&place).copied().unwrap_or(0)
+    }
+
+    /// The unread messages in the open folder.
+    pub fn unread_count(&self) -> usize {
+        let messages = self.contents.messages.iter();
+        messages.filter(|mail| mail.unread).count()
+    }
+
+    /// The messages in the open folder.
+    pub fn message_count(&self) -> usize {
+        self.contents.messages.len()
     }
 
     /// The sidebar entry of `folder` in the open account.
@@ -667,6 +727,120 @@ impl Mailbox {
         self.selected.and_then(|id| self.contents.messages.get(id))
     }
 
+    /// The message to read: the one opened from the conversation, or the
+    /// selected one.
+    pub fn current(&self) -> Option<&Mail> {
+        let selected = self.selected()?;
+        self.open_message
+            .as_ref()
+            .and_then(|id| self.conversation().into_iter().find(|mail| mail.id == *id))
+            .or(Some(selected))
+    }
+
+    /// Opens another message of the selected conversation.
+    pub fn open_message(&mut self, id: MailId) {
+        self.open_message = Some(id);
+    }
+
+    /// The selected conversation, oldest first, with the replies sent to it.
+    pub fn conversation(&self) -> Vec<&Mail> {
+        let Some(index) = self.selected else {
+            return Vec::new();
+        };
+        self.with_threads(|threads| {
+            threads.conversation(&self.contents.messages, self.sent_mail(), index)
+        })
+    }
+
+    /// Every message of this folder in the same conversation as `id`.
+    pub fn conversation_ids(&self, id: &MailId) -> Vec<MailId> {
+        let Some(index) = self.message_index(id) else {
+            return Vec::new();
+        };
+        self.with_threads(|threads| threads.members(index))
+            .iter()
+            .map(|&index| self.contents.messages[index].id.clone())
+            .collect()
+    }
+
+    /// The Sent folder of the open account, unless it is what's open.
+    fn sent_mail(&self) -> &[Mail] {
+        match &self.sent {
+            Some((account, mail))
+                if self.folder() != Folder::Sent && self.account() == Some(*account) =>
+            {
+                mail
+            }
+            _ => &[],
+        }
+    }
+
+    /// Whether the open account's Sent folder has yet to be loaded.
+    pub fn lacks_sent(&self) -> bool {
+        self.account().is_some() && self.account() != self.sent.as_ref().map(|(id, _)| *id)
+    }
+
+    /// Loads the headers of the open account's Sent folder: the saved ones
+    /// at once, then the server's.
+    pub fn sync_sent(
+        &self,
+        accounts: &crate::features::accounts::Accounts,
+    ) -> cosmic::Task<Message> {
+        let Some(account) = accounts
+            .usable_vec()
+            .into_iter()
+            .find(|account| Some(account.id) == self.account())
+        else {
+            return cosmic::Task::none();
+        };
+        let id = account.id;
+        let cached = if self.lacks_sent() {
+            cosmic::Task::perform(
+                remote::cached(vec![account.clone()], Folder::Sent),
+                move |contents| Message::Sent(id, contents),
+            )
+        } else {
+            cosmic::Task::none()
+        };
+        cached.chain(cosmic::Task::perform(
+            remote::sent(account),
+            move |contents| Message::Sent(id, contents),
+        ))
+    }
+
+    pub fn set_sent(&mut self, account: uuid::Uuid, contents: Option<remote::FolderContents>) {
+        if self.account() != Some(account) {
+            return;
+        }
+        let Some(mut contents) = contents else { return };
+        if let Some((known, mail)) = &self.sent
+            && *known == account
+        {
+            // Keep what has been read of them since.
+            let mut previews: HashMap<_, _> = mail
+                .iter()
+                .filter_map(|mail| Some((&mail.id, mail.preview.as_ref()?)))
+                .collect();
+            for mail in &mut contents.messages {
+                if mail.preview.is_none() {
+                    mail.preview = previews.remove(&mail.id).cloned();
+                }
+            }
+        }
+        self.sent = Some((account, contents.messages));
+        self.invalidate_threads();
+    }
+
+    /// Stores what a message says, wherever it is listed.
+    pub fn summarise(&mut self, id: &MailId, summary: &Summary) {
+        let sent = self.sent.iter_mut().flat_map(|(_, mail)| mail);
+        for mail in self.contents.messages.iter_mut().chain(sent) {
+            if mail.id == *id {
+                mail.summarise(summary.clone());
+            }
+        }
+    }
+
     pub fn message_index(&self, id: &MailId) -> Option<usize> {
         self.contents
             .messages
@@ -686,6 +860,7 @@ impl Mailbox {
             return false;
         }
         self.selected = selection;
+        self.open_message = None;
         true
     }
 
@@ -698,10 +873,10 @@ impl Mailbox {
         {
             return None;
         }
-        let mut visible = self.visible_messages(query, drafts);
-        let first = visible.next()?.0;
+        let visible: Vec<_> = self.visible_rows(query, drafts).collect();
+        let first = visible.first()?.index;
         self.selected
-            .filter(|&id| id == first || visible.any(|(visible_id, _)| visible_id == id))
+            .filter(|_| visible.iter().any(|row| row.contains(self.selected)))
             .or(Some(first))
     }
 
@@ -712,8 +887,8 @@ impl Mailbox {
     pub fn restore_list_position(&mut self, query: &str, drafts: usize) -> cosmic::Task<Message> {
         let scroll = self.scroll_to(self.list_offset);
         let focus = self
-            .visible_messages(query, drafts)
-            .position(|(index, _)| Some(index) == self.selected)
+            .visible_rows(query, drafts)
+            .position(|row| row.contains(self.selected))
             .map_or_else(cosmic::Task::none, |position| {
                 widget::button::focus(self.row_ids[position].clone())
             });
@@ -743,17 +918,14 @@ impl Mailbox {
         }
     }
 
-    fn visible_messages<'a>(
+    fn visible_rows<'a>(
         &'a self,
         query: &'a str,
         drafts: usize,
-    ) -> impl Iterator<Item = (usize, &'a Mail)> {
+    ) -> impl Iterator<Item = ThreadRow<'a>> {
         let rows = self.thread_rows(query);
         let range = self.page_for(drafts, rows.len()).messages;
-        rows.into_iter()
-            .skip(range.start)
-            .take(range.len())
-            .map(|row| (row.index, row.mail))
+        rows.into_iter().skip(range.start).take(range.len())
     }
 
     pub fn turn_page(
@@ -784,9 +956,10 @@ impl Mailbox {
         query: &'a str,
         drafts: usize,
     ) -> impl Iterator<Item = &'a str> {
-        self.visible_messages(query, drafts)
-            .map(|(_, mail)| mail.address.as_str())
-            .chain(self.selected().map(|mail| mail.address.as_str()))
+        self.visible_rows(query, drafts)
+            .map(|row| row.mail)
+            .chain(self.conversation())
+            .map(|mail| mail.address.as_str())
     }
 
     pub fn set_sort_order(&mut self, order: SortOrder) -> cosmic::Task<Message> {
@@ -795,6 +968,10 @@ impl Mailbox {
         }
         self.sort_order = order;
         self.reset_page()
+    }
+
+    pub fn sort_order(&self) -> SortOrder {
+        self.sort_order
     }
 
     pub fn unread_only(&self) -> bool {
@@ -817,49 +994,24 @@ impl Mailbox {
         if !matches!(self.status, Status::Loaded) {
             return Vec::new();
         }
-        let messages = &self.contents.messages;
-        let mut threads = self.threads.borrow_mut();
-        if threads
-            .as_ref()
-            .is_none_or(|threads| threads.message_count() != messages.len())
-        {
-            *threads = Some(Threads::new(messages));
-        }
         let filter = Filter {
             query,
             unread_only: self.unread_only,
             starred_only: self.folder() == Folder::Starred,
             keep: self.selected,
         };
-        threads
-            .as_ref()
-            .unwrap()
-            .rows(messages, self.sort_order, &filter, &self.expanded_threads)
+        self.with_threads(|threads| threads.rows(&self.contents.messages, self.sort_order, &filter))
     }
 
-    pub fn toggle_thread(&mut self, key: MailId, query: &str) -> Option<usize> {
-        if self.expanded_threads.contains(&key) {
-            let rows = self.thread_rows(query);
-            let select_parent = rows
-                .iter()
-                .any(|row| Some(row.index) == self.selected && row.parent == Some(&key));
-            let parent = select_parent
-                .then(|| {
-                    rows.iter()
-                        .find(|row| {
-                            row.summary
-                                .as_ref()
-                                .is_some_and(|summary| summary.key == &key)
-                        })
-                        .map(|row| row.index)
-                })
-                .flatten();
-            self.expanded_threads.remove(&key);
-            parent
-        } else {
-            self.expanded_threads.insert(key);
-            None
-        }
+    /// Uses the conversations, working them out first if the list changed.
+    fn with_threads<T>(&self, read: impl FnOnce(&Threads) -> T) -> T {
+        let messages = &self.contents.messages;
+        let mut threads = self.threads.borrow_mut();
+        let current = threads
+            .take()
+            .filter(|threads| threads.message_count() == messages.len())
+            .unwrap_or_else(|| Threads::new(messages, self.sent_mail()));
+        read(threads.insert(current))
     }
 
     pub fn step_selection(
@@ -872,7 +1024,7 @@ impl Mailbox {
         let page = self.page_for(drafts, rows.len());
         let Some(position) = rows
             .iter()
-            .position(|row| Some(row.index) == self.selected)
+            .position(|row| row.contains(self.selected))
             .filter(|position| page.messages.contains(position))
         else {
             return (self.selection_for(query, drafts), cosmic::Task::none());
@@ -1050,6 +1202,8 @@ mod tests {
             time: String::new(),
             timestamp: 4 - i64::from(uid),
             thread: None,
+            preview: None,
+            has_attachment: false,
         }
     }
 
@@ -1099,6 +1253,7 @@ mod tests {
                 .parse_headers(headers.as_bytes())
                 .unwrap();
             mail.thread = Some(threads::ThreadHeaders::from_headers(&parsed));
+            mail.timestamp = i64::from(uid);
             mail
         };
         let reply = with_headers(
@@ -1121,24 +1276,31 @@ mod tests {
             rows.iter().map(|row| row.index).collect::<Vec<_>>(),
             [0, 1, 3]
         );
-        let thread = rows[0].summary.as_ref().unwrap();
-        assert_eq!(thread.count, 2);
-        let key = thread.key.clone();
-
-        assert_eq!(mailbox.toggle_thread(key.clone(), ""), None);
-        let rows = mailbox.thread_rows("");
         assert_eq!(
-            rows.iter().map(|row| row.index).collect::<Vec<_>>(),
-            [0, 2, 1, 3]
+            rows.iter().map(|row| row.count).collect::<Vec<_>>(),
+            [2, 1, 1]
         );
-        assert_eq!(rows[1].parent, Some(&key));
-        assert!(mailbox.set_selection(Some(0)));
-        assert_eq!(mailbox.step_selection("", 0, 1).0, Some(2));
-        assert_eq!(mailbox.thread_rows("Earlier")[0].index, 2);
+        let earlier = mailbox.contents.messages[2].id.clone();
+        let later = mailbox.contents.messages[0].id.clone();
+        drop(rows);
 
+        // The reader opens the messages of a conversation, oldest first. The
+        // list has one row for it, whichever message is open.
+        assert!(mailbox.set_selection(Some(0)));
+        let conversation = mailbox.conversation();
+        let subjects: Vec<_> = conversation.iter().map(|mail| &mail.subject).collect();
+        assert_eq!(subjects, ["Earlier reply", "Later reply"]);
+        assert_eq!(mailbox.current().unwrap().id, later);
+        mailbox.open_message(earlier.clone());
+        assert_eq!(mailbox.current().unwrap().id, earlier);
+        assert_eq!(mailbox.selected().unwrap().id, later);
+        assert_eq!(mailbox.step_selection("", 0, 1).0, Some(1));
+        assert_eq!(mailbox.conversation_ids(&earlier), [later, earlier]);
+
+        // Searching finds the conversation by any of its messages.
+        assert_eq!(mailbox.thread_rows("Earlier")[0].index, 2);
         assert!(mailbox.set_selection(Some(2)));
-        assert_eq!(mailbox.toggle_thread(key, ""), Some(0));
-        assert_eq!(mailbox.thread_rows("").len(), 3);
+        assert_eq!(mailbox.selection_for("", 0), Some(2), "it stays selected");
     }
 
     #[test]
@@ -1441,7 +1603,7 @@ mod tests {
         );
         mailbox.syncing = true;
         mailbox.update_download(mailbox.request, Some(remote::DownloadEvent::Started(2)));
-        assert!(matches!(mailbox.activity(), Activity::Changing));
+        assert!(mailbox.has_pending_changes());
         assert!(matches!(
             mailbox.fetch_activity(),
             Some(FetchActivity::Downloading { saved: 0, total: 2 })
@@ -1579,10 +1741,7 @@ mod tests {
 
         let query = "Match";
         assert_eq!(mailbox.page(query, 0).count, 3);
-        assert_eq!(
-            mailbox.visible_messages(query, 0).count(),
-            MESSAGES_PER_PAGE
-        );
+        assert_eq!(mailbox.visible_rows(query, 0).count(), MESSAGES_PER_PAGE);
         assert!(mailbox.set_selection(Some((MESSAGES_PER_PAGE - 1) * 2)));
         let (selection, _) = mailbox.step_selection(query, 0, 1);
         assert_eq!(selection, Some(MESSAGES_PER_PAGE * 2));
@@ -1595,7 +1754,7 @@ mod tests {
         assert!(mailbox.turn_page(query, 0, 1).is_some());
         assert!(mailbox.turn_page(query, 0, 1).is_some());
         assert!(mailbox.turn_page(query, 0, 1).is_none());
-        assert_eq!(mailbox.visible_messages(query, 0).count(), 1);
+        assert_eq!(mailbox.visible_rows(query, 0).count(), 1);
         mailbox.contents.messages.truncate(MESSAGES_PER_PAGE);
         assert_eq!(mailbox.page(query, 0).index, 0);
     }
@@ -1650,8 +1809,8 @@ mod tests {
 
             assert!(
                 mailbox
-                    .visible_messages(query, 0)
-                    .map(|(index, _)| index)
+                    .visible_rows(query, 0)
+                    .map(|row| row.index)
                     .eq(expected.iter().copied())
             );
             for (position, id) in mailbox.row_ids.iter().take(3).enumerate() {

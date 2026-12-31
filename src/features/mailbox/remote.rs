@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::{
-    Change, Contact, CustomFolder, Folder, Mail, MailId, Removal,
+    Change, Contact, CustomFolder, Folder, Mail, MailId, Removal, Summary,
     cache::{self, Cache, Snapshot},
     sorting::{self, Failure, Matches, SortRecord, Sorted},
 };
@@ -122,6 +122,17 @@ pub enum DownloadEvent {
     Started(usize),
     Saved(usize),
     Finished,
+    /// What the downloaded messages say.
+    Summaries(Vec<(MailId, Summary)>),
+}
+
+/// Which message bodies a sync downloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Prefetch {
+    Off,
+    /// Those of messages that weren't there at the last sync.
+    New,
+    All,
 }
 
 struct HeaderProgress<'a>(&'a mpsc::UnboundedSender<DownloadEvent>);
@@ -136,7 +147,7 @@ pub(super) async fn load(
     accounts: Vec<Account>,
     folder: Folder,
     downloads: mpsc::UnboundedSender<DownloadEvent>,
-    prefetch: bool,
+    prefetch: Prefetch,
     stream_headers: bool,
     rules: Arc<RuleSet>,
 ) -> FolderContents {
@@ -192,11 +203,34 @@ pub struct InboxCheck {
 
 pub(crate) async fn poll_inbox(accounts: Vec<Account>, rules: Arc<RuleSet>) -> InboxCheck {
     let (downloads, _progress) = mpsc::unbounded_channel();
-    let contents = load(accounts, Folder::Inbox, downloads, false, false, rules).await;
+    let contents = load(
+        accounts,
+        Folder::Inbox,
+        downloads,
+        Prefetch::Off,
+        false,
+        rules,
+    )
+    .await;
     InboxCheck {
         succeeded: contents.failures.is_empty(),
         sorted: contents.sorted > 0,
     }
+}
+
+/// Syncs the headers of an account's Sent folder.
+pub(super) async fn sent(account: Account) -> Option<FolderContents> {
+    let (downloads, _progress) = mpsc::unbounded_channel();
+    let contents = load(
+        vec![account],
+        Folder::Sent,
+        downloads,
+        Prefetch::Off,
+        false,
+        Arc::default(),
+    )
+    .await;
+    contents.failures.is_empty().then_some(contents)
 }
 
 /// Which headers a sync shows in the list as they arrive.
@@ -229,7 +263,7 @@ async fn sync(
     account: Account,
     folder: Folder,
     downloads: mpsc::UnboundedSender<DownloadEvent>,
-    prefetch: bool,
+    prefetch: Prefetch,
     stream_headers: bool,
     rules: Vec<Rule>,
 ) -> Result<Snapshot, Error> {
@@ -260,6 +294,11 @@ async fn sync(
                 .and_then(|cache| cache.sync_lock(folder).ok());
             let cache = cache.filter(|_| lock.is_some());
             let previous = cache.as_ref().and_then(|cache| cache.snapshot(folder));
+            let last_uid = previous
+                .iter()
+                .flat_map(|snapshot| &snapshot.messages)
+                .map(|mail| mail.id.uid)
+                .max();
             let record = cache
                 .as_ref()
                 .filter(|_| folder == Folder::Inbox)
@@ -291,32 +330,54 @@ async fn sync(
                 }
             }
             drop(lock);
-            let pending = cache
-                .as_ref()
-                .filter(|_| prefetch && !downloads.is_closed())
-                .map(|cache| {
-                    snapshot
-                        .messages
-                        .iter()
-                        .rev()
-                        .filter_map(|mail| {
-                            let size = sizes
-                                .get(&mail.id.uid)
-                                .copied()
-                                .flatten()
-                                .map(|size| size as usize);
-                            let path = cache.body_path(&mail.id);
-                            (!path.is_file() && size.is_none_or(|size| size <= MAX_BODY_BYTES))
-                                .then_some((mail.id.uid, size, path))
-                        })
-                        .collect::<Vec<_>>()
-                });
+            let Some(cache) = cache.filter(|_| prefetch != Prefetch::Off && !downloads.is_closed())
+            else {
+                let _ = send.send(snapshot);
+                return Ok(());
+            };
+            let mut pending = Vec::new();
+            let mut unread_bodies = Vec::new();
+            for mail in snapshot.messages.iter().rev() {
+                if prefetch == Prefetch::New && last_uid.is_some_and(|last| mail.id.uid <= last) {
+                    continue;
+                }
+                let size = sizes
+                    .get(&mail.id.uid)
+                    .copied()
+                    .flatten()
+                    .map(|size| size as usize);
+                let path = cache.body_path(&mail.id);
+                if path.is_file() {
+                    if mail.preview.is_none() {
+                        unread_bodies.push((mail.id.clone(), path));
+                    }
+                } else if size.is_none_or(|size| size <= MAX_BODY_BYTES) {
+                    pending.push((mail.id.clone(), size, path));
+                }
+            }
             let _ = send.send(snapshot);
-            if let Some(pending) = pending.filter(|pending| !pending.is_empty()) {
+            let mut summaries = Summaries {
+                cache: &cache,
+                folder,
+                downloads: &downloads,
+                fresh: Vec::new(),
+                unsaved: HashMap::new(),
+            };
+            for (id, path) in unread_bodies {
+                if downloads.is_closed() {
+                    break;
+                }
+                if let Ok(body) = std::fs::read(path) {
+                    summaries.add(id, &body);
+                }
+            }
+            summaries.save();
+            if !pending.is_empty() {
                 let _ = downloads.send(DownloadEvent::Started(pending.len()));
-                prefetch_bodies(session, pending, &downloads);
+                prefetch_bodies(session, pending, &downloads, &mut summaries);
                 let _ = downloads.send(DownloadEvent::Finished);
             }
+            summaries.save();
             Ok(())
         })
         .await
@@ -329,6 +390,58 @@ async fn sync(
             result.map_err(|_| accounts::Error::ConnectionTask)??;
             Err(Error::Fetch)
         }
+    }
+}
+
+/// Collects what downloaded messages say, for the list and its snapshot.
+struct Summaries<'a> {
+    cache: &'a Cache,
+    folder: Folder,
+    downloads: &'a mpsc::UnboundedSender<DownloadEvent>,
+    /// Not yet shown in the list.
+    fresh: Vec<(MailId, Summary)>,
+    unsaved: HashMap<MailId, Summary>,
+}
+
+impl Summaries<'_> {
+    fn add(&mut self, id: MailId, body: &[u8]) {
+        let summary = crate::features::reader::summary(body);
+        self.unsaved.insert(id.clone(), summary.clone());
+        self.fresh.push((id, summary));
+        if self.fresh.len() >= 25 {
+            self.show();
+        }
+        if self.unsaved.len() >= 500 {
+            self.save();
+        }
+    }
+
+    fn show(&mut self) {
+        if !self.fresh.is_empty() {
+            let _ = self
+                .downloads
+                .send(DownloadEvent::Summaries(std::mem::take(&mut self.fresh)));
+        }
+    }
+
+    /// Adds them to the folder's snapshot, which another sync may have
+    /// replaced since.
+    fn save(&mut self) {
+        self.show();
+        if self.unsaved.is_empty() {
+            return;
+        }
+        if let Ok(_lock) = self.cache.sync_lock(self.folder)
+            && let Some(mut snapshot) = self.cache.snapshot(self.folder)
+        {
+            for mail in &mut snapshot.messages {
+                if let Some(summary) = self.unsaved.remove(&mail.id) {
+                    mail.summarise(summary);
+                }
+            }
+            let _ = self.cache.save_snapshot(self.folder, &snapshot);
+        }
+        self.unsaved.clear();
     }
 }
 
@@ -566,6 +679,26 @@ async fn sync_starred(account: Account) -> Result<Snapshot, Error> {
         return Ok(snapshot);
     };
     tokio::task::spawn_blocking(move || {
+        let mut snapshot = snapshot;
+        let mut known: HashMap<_, _> = cache
+            .snapshot(Folder::Starred)
+            .into_iter()
+            .flat_map(|snapshot| snapshot.messages)
+            .map(|mail| (mail.id.clone(), mail))
+            .collect();
+        for mail in &mut snapshot.messages {
+            if mail.preview.is_some() {
+                continue;
+            }
+            if let Some(known) = known.remove(&mail.id)
+                && known.preview.is_some()
+            {
+                mail.preview = known.preview;
+                mail.has_attachment = known.has_attachment;
+            } else if let Ok(body) = std::fs::read(cache.body_path(&mail.id)) {
+                mail.summarise(crate::features::reader::summary(&body));
+            }
+        }
         let _ = cache.save_snapshot(Folder::Starred, &snapshot);
         snapshot
     })
@@ -879,6 +1012,8 @@ fn header_mail(
             super::threads::ThreadHeaders::default,
             super::threads::ThreadHeaders::from_headers,
         )),
+        preview: None,
+        has_attachment: false,
     }
 }
 
@@ -929,8 +1064,9 @@ fn uid_set(uids: impl Iterator<Item = u32>) -> String {
 
 fn prefetch_bodies(
     session: &mut Session,
-    pending: Vec<(u32, Option<usize>, PathBuf)>,
+    pending: Vec<(MailId, Option<usize>, PathBuf)>,
     downloads: &mpsc::UnboundedSender<DownloadEvent>,
+    summaries: &mut Summaries<'_>,
 ) {
     let (small, large): (Vec<_>, Vec<_>) = pending
         .into_iter()
@@ -950,25 +1086,27 @@ fn prefetch_bodies(
         let mut saved = batch.len() - missing.len();
         if !missing.is_empty() {
             let Ok(fetched) = session.uid_fetch(
-                uid_set(missing.iter().map(|(uid, _, _)| *uid)),
+                uid_set(missing.iter().map(|(id, _, _)| id.uid)),
                 format!("(UID BODY.PEEK[]<0.{}>)", limit + 1),
             ) else {
                 break;
             };
-            for &(uid, size, ref path) in missing {
+            for (id, size, path) in missing {
                 if let Some(body) = fetched
                     .iter()
-                    .find(|message| message.uid == Some(uid))
+                    .find(|message| message.uid == Some(id.uid))
                     .and_then(|message| message.body())
                     .filter(|body| {
                         body.len() <= limit && size.is_none_or(|size| size == body.len())
                     })
                     && cache::save_body(path, body).is_ok()
                 {
+                    summaries.add(id.clone(), body);
                     saved += 1;
                 }
             }
         }
+        summaries.show();
         if saved > 0 {
             let _ = downloads.send(DownloadEvent::Saved(saved));
         }
@@ -1433,6 +1571,14 @@ pub(super) async fn change(
         Ok(())
     })
     .await
+}
+
+/// Reads what a message says, downloading it if it isn't saved.
+pub async fn summary(account: Account, id: MailId) -> Result<Summary, Error> {
+    let body = body(account, id).await?;
+    tokio::task::spawn_blocking(move || crate::features::reader::summary(&body))
+        .await
+        .map_err(|_| Error::Fetch)
 }
 
 pub async fn body(account: Account, id: MailId) -> Result<Arc<[u8]>, Error> {

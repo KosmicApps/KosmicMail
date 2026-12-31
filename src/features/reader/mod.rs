@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::features::mailbox::{Change, Contact, Mail, MailId, remote};
+use crate::app::chrome::WindowAction;
+use crate::features::mailbox::{Change, Contact, Mail, MailId, Summary, remote};
 use cosmic::{Task, iced::Subscription};
 use kosmicmail::EmailView;
 use std::{collections::HashMap, sync::Arc};
@@ -10,8 +11,9 @@ mod message;
 mod view;
 
 use attachments::Attachment;
-pub use message::ComposeDetails;
 use message::PreparedMessage;
+pub use message::{ComposeDetails, one_line, summary};
+pub use view::Shown;
 
 #[derive(Clone, Debug)]
 pub enum Message {
@@ -30,7 +32,13 @@ pub enum Message {
     ComposeTo(String),
     /// A `mailto:` link in the message body was clicked.
     OpenMailto(String),
+    /// Acts on the whole conversation.
     Change(Change),
+    /// Opens a folded message.
+    Unfold(MailId),
+    /// Shows every message of a long conversation.
+    UnfoldAll,
+    Window(WindowAction),
 }
 
 pub struct Reader {
@@ -38,6 +46,9 @@ pub struct Reader {
     theme_overrides: HashMap<MailId, bool>,
     body: Body,
     request: u64,
+    /// The message that is open, or being opened.
+    mail: Option<MailId>,
+    unfolded: bool,
     recipients: Vec<Contact>,
     attachments: Vec<Attachment>,
     attachment_source: Option<Arc<[u8]>>,
@@ -62,6 +73,8 @@ impl Reader {
             theme_overrides: HashMap::new(),
             body: Body::Empty,
             request: 0,
+            mail: None,
+            unfolded: false,
             recipients: Vec::new(),
             attachments: Vec::new(),
             attachment_source: None,
@@ -75,6 +88,7 @@ impl Reader {
 
     pub fn release_window(&mut self) {
         self.request += 1;
+        self.mail = None;
         self.email = None;
         self.attachments.clear();
         self.attachment_source = None;
@@ -87,6 +101,7 @@ impl Reader {
         accounts: &crate::features::accounts::Accounts,
     ) -> Task<Message> {
         self.request += 1;
+        self.mail = mail.map(|mail| mail.id.clone());
         self.body = Body::Empty;
         self.recipients.clear();
         self.attachments.clear();
@@ -121,15 +136,25 @@ impl Reader {
         )
     }
 
+    /// The message that is open, or being opened.
+    pub fn mail(&self) -> Option<&MailId> {
+        self.mail.as_ref()
+    }
+
+    /// Shows a downloaded message. Returns what it says, for the list.
     pub fn finish_load(
         &mut self,
         request: u64,
         result: Result<PreparedMessage, remote::Error>,
         load_remote_images: bool,
-    ) {
+    ) -> Option<(MailId, Summary)> {
         if request != self.request {
-            return;
+            return None;
         }
+        let summary = result
+            .as_ref()
+            .ok()
+            .and_then(|message| Some((self.mail.clone()?, message.summary.clone())));
         let rendered = result.map_err(remote::Error::text).and_then(|message| {
             self.reply_address = message.details.reply_address;
             self.message_id = message.details.message_id;
@@ -141,12 +166,12 @@ impl Reader {
 
             let body = message.body?;
             if let Some(view) = &mut self.email {
-                view.set_prepared(body, load_remote_images);
+                view.set_prepared(body, load_remote_images)?;
             } else {
                 self.email = Some(EmailView::from_prepared(
                     body,
                     load_remote_images,
-                    cosmic::theme::is_dark(),
+                    view::app_colours(),
                 )?);
             }
             Ok(())
@@ -155,6 +180,12 @@ impl Reader {
             Ok(()) => Body::Ready,
             Err(error) => Body::Failed(error),
         };
+        summary
+    }
+
+    /// Whether every message of a long conversation shows.
+    pub fn set_unfolded(&mut self, unfolded: bool) {
+        self.unfolded = unfolded;
     }
 
     pub fn set_remote_images(&mut self, enabled: bool) {
@@ -173,7 +204,17 @@ impl Reader {
         }
     }
 
-    pub fn reply_address<'a>(&'a self, mail: &'a Mail) -> &'a str {
+    /// Who a reply goes to. A reply to one's own message goes to whoever
+    /// that was sent to.
+    pub fn reply_address<'a>(&'a self, mail: &'a Mail, own: &[String]) -> &'a str {
+        let is_own = |address: &str| own.iter().any(|own| own.eq_ignore_ascii_case(address));
+        if is_own(&mail.address) {
+            let recipients = mail.recipients.as_deref().unwrap_or(&self.recipients);
+            let mut addresses = recipients.iter().map(|contact| contact.address.as_str());
+            if let Some(other) = addresses.find(|address| !is_own(address)) {
+                return other;
+            }
+        }
         self.reply_address.as_deref().unwrap_or(&mail.address)
     }
 
@@ -187,10 +228,6 @@ impl Reader {
 
     pub fn forward_text(&self) -> &str {
         &self.forward_text
-    }
-
-    pub fn is_loading(&self) -> bool {
-        matches!(self.body, Body::Loading)
     }
 
     pub fn is_open(&self) -> bool {
